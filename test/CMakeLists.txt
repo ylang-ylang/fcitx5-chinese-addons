@@ -97,6 +97,11 @@ add_executable(testenglishpreference testenglishpreference.cpp
 target_link_libraries(testenglishpreference Fcitx5::Utils)
 add_test(NAME testenglishpreference COMMAND testenglishpreference)
 
+add_executable(testaccuracylogger testaccuracylogger.cpp
+               ../im/pinyin/accuracylogger.cpp)
+target_link_libraries(testaccuracylogger Fcitx5::Utils)
+add_test(NAME testaccuracylogger COMMAND testaccuracylogger)
+
 add_executable(testsymboldictionary testsymboldictionary.cpp ../im/pinyin/symboldictionary.cpp)
 target_link_libraries(testsymboldictionary Fcitx5::Utils LibIME::Core)
 add_test(NAME testsymboldictionary COMMAND testsymboldictionary)

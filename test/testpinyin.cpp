@@ -8,6 +8,7 @@
 #include "testfrontend_public.h"
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <fcitx-config/rawconfig.h>
 #include <fcitx-utils/event.h>
 #include <fcitx-utils/eventdispatcher.h>
@@ -26,6 +27,8 @@
 #include <fcitx/inputmethodmanager.h>
 #include <fcitx/inputpanel.h>
 #include <fcitx/instance.h>
+#include <filesystem>
+#include <fstream>
 #include <initializer_list>
 #include <iterator>
 #include <memory>
@@ -1088,6 +1091,194 @@ void testPunctuationPart2(Instance *instance) {
     });
 }
 
+void testDiagnosticLogging(Instance *instance) {
+    instance->eventDispatcher().schedule([instance]() {
+        auto *pinyin = instance->addonManager().addon("pinyin");
+        auto *testfrontend = instance->addonManager().addon("testfrontend");
+        auto uuid =
+            testfrontend->call<ITestFrontend::createInputContext>("diagapp");
+        auto *ic = instance->inputContextManager().findByUUID(uuid);
+        FCITX_ASSERT(ic);
+        instance->setCurrentInputMethod(ic, "pinyin", true);
+
+        const auto xdgDataHome =
+            std::filesystem::path(TESTING_BINARY_DIR) / "test_diag_xdg_data";
+        const auto logPath =
+            xdgDataHome / "fcitx5" / "pinyin" / "diagnostic.jsonl";
+        auto rotatedPath = logPath;
+        rotatedPath += ".1";
+        std::error_code ec;
+        std::filesystem::remove_all(xdgDataHome, ec);
+        ::setenv("XDG_DATA_HOME", xdgDataHome.c_str(), 1);
+
+        RawConfig config;
+        config.setValueByPath("DiagnosticLogEnabled", "True");
+        config.setValueByPath("DiagnosticLogRedactText", "False");
+        config.setValueByPath("PageSize", "5");
+        pinyin->setConfig(config);
+
+        const auto type = [&](const decltype(uuid) &targetUuid,
+                              std::string_view input) {
+            for (const auto key : input) {
+                testfrontend->call<ITestFrontend::keyEvent>(
+                    targetUuid, Key(std::string(1, key)), false);
+            }
+        };
+
+        // 1. Top-1 Space commit (rank == 0, page == 0).
+        type(uuid, "nihao");
+        const auto top1 =
+            ic->inputPanel().candidateList()->candidate(0).text().toString();
+        testfrontend->call<ITestFrontend::pushCommitExpectation>(top1);
+        testfrontend->call<ITestFrontend::keyEvent>(uuid, Key("space"), false);
+
+        // 2. Digit-key non-top-1 commit (rank == 1).
+        type(uuid, "ni");
+        const auto second =
+            ic->inputPanel().candidateList()->candidate(1).text().toString();
+        testfrontend->call<ITestFrontend::pushCommitExpectation>(second);
+        testfrontend->call<ITestFrontend::keyEvent>(uuid, Key("2"), false);
+
+        // 3. Paged selection (page >= 1, page_turns >= 1).
+        type(uuid, "ni");
+        testfrontend->call<ITestFrontend::keyEvent>(uuid, Key("equal"), false);
+        const auto pagedCand =
+            ic->inputPanel().candidateList()->candidate(1).text().toString();
+        testfrontend->call<ITestFrontend::pushCommitExpectation>(pagedCand);
+        testfrontend->call<ITestFrontend::keyEvent>(uuid, Key("2"), false);
+
+        // 4. Preedit BackSpace (preedit_bs >= 1, preedit_edits recorded).
+        type(uuid, "nihaox");
+        testfrontend->call<ITestFrontend::keyEvent>(
+            uuid, Key(FcitxKey_BackSpace), false);
+        const auto fixedTop1 =
+            ic->inputPanel().candidateList()->candidate(0).text().toString();
+        testfrontend->call<ITestFrontend::pushCommitExpectation>(fixedTop1);
+        testfrontend->call<ITestFrontend::keyEvent>(uuid, Key("space"), false);
+
+        // 5. Post-commit BackSpace + immediate retype.
+        type(uuid, "ni");
+        const auto beforeRetype =
+            ic->inputPanel().candidateList()->candidate(0).text().toString();
+        testfrontend->call<ITestFrontend::pushCommitExpectation>(beforeRetype);
+        testfrontend->call<ITestFrontend::keyEvent>(uuid, Key("space"), false);
+        testfrontend->call<ITestFrontend::keyEvent>(
+            uuid, Key(FcitxKey_BackSpace), false);
+        type(uuid, "ni");
+        const auto retyped =
+            ic->inputPanel().candidateList()->candidate(1).text().toString();
+        testfrontend->call<ITestFrontend::pushCommitExpectation>(retyped);
+        testfrontend->call<ITestFrontend::keyEvent>(uuid, Key("2"), false);
+
+        // 6. Escape abort.
+        type(uuid, "shijie");
+        testfrontend->call<ITestFrontend::keyEvent>(uuid, Key("Escape"), false);
+
+        // 7. Sensitive IC (PasswordOrSensitive) produces zero log entries.
+        auto secretUuid =
+            testfrontend->call<ITestFrontend::createInputContext>("secretapp");
+        auto *secretIc = instance->inputContextManager().findByUUID(secretUuid);
+        FCITX_ASSERT(secretIc);
+        secretIc->setCapabilityFlags(CapabilityFlag::Sensitive);
+        instance->setCurrentInputMethod(secretIc, "pinyin", true);
+        type(secretUuid, "nihao");
+        FCITX_ASSERT(secretIc->inputPanel().candidateList());
+        const auto secretTop1 = secretIc->inputPanel()
+                                    .candidateList()
+                                    ->candidate(0)
+                                    .text()
+                                    .toString();
+        testfrontend->call<ITestFrontend::pushCommitExpectation>(secretTop1);
+        testfrontend->call<ITestFrontend::keyEvent>(secretUuid, Key("space"),
+                                                    false);
+        testfrontend->call<ITestFrontend::keyEvent>(
+            secretUuid, Key(FcitxKey_BackSpace), false);
+        type(secretUuid, "shijie");
+        testfrontend->call<ITestFrontend::keyEvent>(secretUuid, Key("Escape"),
+                                                    false);
+
+        // Restore default config (disabled).
+        config.setValueByPath("DiagnosticLogEnabled", "False");
+        config.setValueByPath("PageSize", "7");
+        pinyin->setConfig(config);
+
+        FCITX_ASSERT(std::filesystem::exists(logPath));
+        std::ifstream in(logPath);
+        std::vector<std::string> lines;
+        std::string line;
+        while (std::getline(in, line)) {
+            if (!line.empty()) {
+                lines.push_back(line);
+            }
+        }
+        FCITX_ASSERT(lines.size() >= 8) << "Got lines: " << lines.size();
+
+        bool sawConfig = false;
+        bool sawSpaceTop1 = false;
+        bool sawDigitRank1 = false;
+        bool sawPaged = false;
+        bool sawPreeditBs = false;
+        bool sawPostBsRetype = false;
+        bool sawRetypeCommit = false;
+        bool sawAbort = false;
+
+        for (const auto &entry : lines) {
+            FCITX_ASSERT(entry.find("secretapp") == std::string::npos)
+                << "Sensitive IC leaked into diagnostic log: " << entry;
+            if (entry.find("\"ev\":\"config\"") != std::string::npos &&
+                entry.find("\"page_size\":5") != std::string::npos) {
+                sawConfig = true;
+            }
+            if (entry.find("\"ev\":\"commit\"") != std::string::npos &&
+                entry.find("\"trigger\":\"space\"") != std::string::npos &&
+                entry.find("\"rank\":0") != std::string::npos &&
+                entry.find("\"page\":0") != std::string::npos &&
+                entry.find("\"raw\":\"nihao\"") != std::string::npos) {
+                sawSpaceTop1 = true;
+            }
+            if (entry.find("\"ev\":\"commit\"") != std::string::npos &&
+                entry.find("\"trigger\":\"digit\"") != std::string::npos &&
+                entry.find("\"rank\":1") != std::string::npos &&
+                entry.find("\"page\":0") != std::string::npos) {
+                sawDigitRank1 = true;
+            }
+            if (entry.find("\"ev\":\"commit\"") != std::string::npos &&
+                entry.find("\"page\":1") != std::string::npos &&
+                entry.find("\"page_turns\":1") != std::string::npos) {
+                sawPaged = true;
+            }
+            if (entry.find("\"ev\":\"commit\"") != std::string::npos &&
+                entry.find("\"preedit_bs\":1") != std::string::npos &&
+                entry.find("\"before\":\"nihaox\"") != std::string::npos &&
+                entry.find("\"after\":\"nihao\"") != std::string::npos) {
+                sawPreeditBs = true;
+            }
+            if (entry.find("\"ev\":\"post_bs\"") != std::string::npos &&
+                entry.find("\"closed_by\":\"retype\"") != std::string::npos &&
+                entry.find("\"bs_count\":1") != std::string::npos &&
+                entry.find("\"commit_id\":5") != std::string::npos) {
+                sawPostBsRetype = true;
+            }
+            if (entry.find("\"ev\":\"commit\"") != std::string::npos &&
+                entry.find("\"retype_of\":5") != std::string::npos) {
+                sawRetypeCommit = true;
+            }
+            if (entry.find("\"ev\":\"abort\"") != std::string::npos &&
+                entry.find("\"raw\":\"shijie\"") != std::string::npos) {
+                sawAbort = true;
+            }
+        }
+        FCITX_ASSERT(sawConfig);
+        FCITX_ASSERT(sawSpaceTop1);
+        FCITX_ASSERT(sawDigitRank1);
+        FCITX_ASSERT(sawPaged);
+        FCITX_ASSERT(sawPreeditBs);
+        FCITX_ASSERT(sawPostBsRetype);
+        FCITX_ASSERT(sawRetypeCommit);
+        FCITX_ASSERT(sawAbort);
+    });
+}
+
 } // namespace
 
 int main() {
@@ -1119,6 +1310,7 @@ int main() {
     testPin(&instance);
     testQuickPhraseTrigger(&instance);
     testVQuickPhraseTrigger(&instance);
+    testDiagnosticLogging(&instance);
     testPunctuation(&instance);
     instance.exec();
     endTestEvent.reset();

@@ -1,4 +1,5 @@
 set(PINYIN_SOURCES
+    accuracylogger.cpp
     pinyin.cpp
     chineseenglish.cpp
     customphrase.cpp

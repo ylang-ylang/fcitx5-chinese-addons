@@ -7,6 +7,7 @@
 #ifndef _PINYIN_PINYIN_H_
 #define _PINYIN_PINYIN_H_
 
+#include "accuracylogger.h"
 #include "chineseenglish.h"
 #include "customphrase.h"
 #include "englishexpansion.h"
@@ -423,10 +424,20 @@ FCITX_CONFIGURATION(
                               "matches any regular "
                               "expression from the list.")}}};
     Option<FuzzyConfig> fuzzyConfig{this, "Fuzzy", _("Fuzzy Pinyin")};
+    Option<bool> diagnosticLogEnabled{
+        this, "DiagnosticLogEnabled",
+        _("Enable local accuracy diagnostic logging"), false};
+    Option<int, IntConstrain> diagnosticLogMaxBytes{
+        this, "DiagnosticLogMaxBytes", _("Maximum diagnostic log size (bytes)"),
+        10485760, IntConstrain(65536, 104857600)};
+    Option<bool> diagnosticLogRedactText{
+        this, "DiagnosticLogRedactText",
+        _("Redact typed text and candidates in diagnostic log"), false};
     HiddenOption<bool> firstRun{this, "FirstRun", "FirstRun", true};)
 
 struct EventSourceTime;
 class CandidateList;
+class CandidateWord;
 class PinyinEngine;
 
 enum class PinyinMode {
@@ -472,6 +483,8 @@ public:
 
     std::string englishPhraseAccepted_;
     std::string englishPhraseCurrent_;
+
+    PinyinDiagnosticState diag_;
 };
 
 class PinyinEngine final : public InputMethodEngineV3,
@@ -542,6 +555,15 @@ public:
                           const std::string &phrase);
     void selectChineseEnglishCandidate(InputContext *inputContext,
                                        size_t selectLength,
+                                       const std::string &word);
+
+    void recordDiagnosticCandidateSelect(InputContext *inputContext,
+                                         const CandidateWord &candidate);
+    void recordDiagnosticStrokeCommit(InputContext *inputContext,
+                                      const CandidateWord &candidate,
+                                      const std::string &word);
+    void recordDiagnosticPredictCommit(InputContext *inputContext,
+                                       const CandidateWord &candidate,
                                        const std::string &word);
 
     FCITX_ADDON_DEPENDENCY_LOADER(cloudpinyin, instance_->addonManager());
@@ -634,6 +656,24 @@ private:
                   std::list<std::unique_ptr<TaskToken>> &taskTokens);
     void saveCustomPhrase();
 
+    bool isDiagnosticSensitive(InputContext *inputContext) const;
+    std::vector<DiagnosticCandidateSnapshot>
+    snapshotDiagnosticTopK(InputContext *inputContext) const;
+    DiagnosticSegmentRecord
+    buildDiagnosticSegment(InputContext *inputContext,
+                           const CandidateWord &candidate) const;
+    void emitDiagnosticConfig();
+    void emitDiagnosticCommit(InputContext *inputContext,
+                              DiagnosticCommitEvent event);
+    void emitDiagnosticAbort(InputContext *inputContext,
+                             std::string_view rawOverride = {},
+                             std::string_view segOverride = {});
+    void closeDiagnosticPostBs(InputContext *inputContext,
+                               std::string_view closedBy,
+                               bool clearRecentCommits);
+    void handleDiagnosticEmptyBackspace(InputContext *inputContext,
+                                        bool isCtrl);
+
     Instance *instance_;
     PinyinEngineConfig config_;
     PinyinEngineConfig pyConfig_;
@@ -657,6 +697,7 @@ private:
     WorkerThread worker_;
     std::list<std::unique_ptr<TaskToken>> persistentTask_;
     std::list<std::unique_ptr<TaskToken>> tasks_;
+    AccuracyLogger accuracyLogger_;
 
     FCITX_ADDON_DEPENDENCY_LOADER(quickphrase, instance_->addonManager());
     FCITX_ADDON_DEPENDENCY_LOADER(fullwidth, instance_->addonManager());

@@ -297,6 +297,7 @@ public:
     }
 
 private:
+    PinyinEngine *engine_;
     static constexpr std::array<std::string_view, 4> ProgerssString = {
         "◐",
         "◓",
