@@ -529,8 +529,11 @@ uint64_t AccuracyLogger::logConfig(const DiagnosticConfigEvent &event) {
     }
     std::string out;
     out.reserve(512);
-    out.append(std::format("{{\"ts_ms\":{},\"ev\":\"config\",\"shuangpin\":",
+    out.append(std::format("{{\"ts_ms\":{},\"ev\":\"config\",\"build_commit\":",
                            nowMs()));
+    appendJsonString(out,
+                     event.buildCommit.empty() ? "unknown" : event.buildCommit);
+    out.append(",\"shuangpin\":");
     appendJsonString(out, event.shuangpin);
     out.append(
         std::format(",\"page_size\":{},\"partial_final\":{},\"correction\":",
@@ -545,11 +548,14 @@ uint64_t AccuracyLogger::logConfig(const DiagnosticConfigEvent &event) {
     }
     out.append(std::format(
         "],\"fuzzy_en\":{},\"fuzzy_en_promote\":{},\"fuzzy_en_min_len\":{},"
-        "\"adaptive_en\":{},\"adaptive_en_threshold\":{},\"cloud_en\":{},"
+        "\"adaptive_en\":{},\"adaptive_en_threshold\":{},\"symbols_enabled\":{}"
+        ",\"shuangpin_typo_correction\":{},\"cloud_en\":{},"
         "\"cloud_idx\":{},\"nbest\":{},\"extra_dicts\":[",
         event.fuzzyEn ? "true" : "false",
         event.fuzzyEnPromote ? "true" : "false", event.fuzzyEnMinLen,
         event.adaptiveEn ? "true" : "false", event.adaptiveEnThreshold,
+        event.symbolsEnabled ? "true" : "false",
+        event.shuangpinTypoCorrection ? "true" : "false",
         event.cloudEn ? "true" : "false", event.cloudIdx, event.nbest));
     for (size_t i = 0; i < event.extraDicts.size(); ++i) {
         if (i > 0) {

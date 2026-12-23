@@ -448,11 +448,29 @@ enum class PinyinMode {
     Punctuation
 };
 
+struct PendingCloudLearn {
+    std::string dictPinyin;
+    std::string dictWord;
+    std::vector<libime::HistoryBigram::WordWithCode> historyWords;
+};
+
 class PinyinState : public InputContextProperty {
 public:
     PinyinState(PinyinEngine *engine);
 
-    libime::PinyinContext context_;
+    libime::PinyinContext &context() { return *context_; }
+    const libime::PinyinContext &context() const { return *context_; }
+    bool hasPendingLearn() const {
+        return pendingLearnContext_ != nullptr ||
+               pendingCloudLearn_.has_value();
+    }
+
+    std::unique_ptr<libime::PinyinContext> context_;
+    std::unique_ptr<libime::PinyinContext> pendingLearnContext_;
+    std::optional<PendingCloudLearn> pendingCloudLearn_;
+    int64_t pendingLearnTimestampMs_ = 0;
+    std::vector<libime::HistoryBigram::WordWithCode>
+        pendingLearnPrevContextWords_;
     bool lastIsPunc_ = false;
 
     PinyinMode mode_ = PinyinMode::Normal;
@@ -537,6 +555,7 @@ public:
 
     void resetStroke(InputContext *inputContext) const;
     void resetForgetCandidate(InputContext *inputContext) const;
+    void flushPendingLearn(InputContext *inputContext) const;
     void forgetCandidate(InputContext *inputContext, size_t index);
     void pinCustomPhrase(InputContext *inputContext,
                          const std::string &customPhrase);
@@ -605,6 +624,11 @@ private:
     bool handlePuncCandidate(KeyEvent &event);
     bool handleCompose(KeyEvent &event);
     void resetPredict(InputContext *inputContext);
+    void flushPendingLearn(PinyinState *state) const;
+    void discardPendingLearn(PinyinState *state,
+                             bool restoreContextWords) const;
+
+    static constexpr int64_t PendingLearnWindowMs = 5000;
 
     std::string evaluateCustomPhrase(InputContext *inputContext,
                                      std::string_view key);

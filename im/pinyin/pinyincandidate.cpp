@@ -133,11 +133,23 @@ bool isSinglePinyin(const libime::PinyinContext &context, size_t idx) {
 
 } // namespace
 
+bool isUnfilledCloudOrPlaceholder(const CandidateWord &candidate) {
+    if (candidate.isPlaceHolder()) {
+        return true;
+    }
+    if (const auto *cloud =
+            dynamic_cast<const CloudPinyinCandidateWord *>(&candidate)) {
+        return !cloud->filled() || cloud->word().empty();
+    }
+    return false;
+}
+
 PinyinPredictCandidateWord::PinyinPredictCandidateWord(PinyinEngine *engine,
                                                        std::string word)
     : CandidateWord(Text(word)), engine_(engine), word_(std::move(word)) {}
 
 void PinyinPredictCandidateWord::select(InputContext *inputContext) const {
+    engine_->flushPendingLearn(inputContext);
     engine_->recordDiagnosticPredictCommit(inputContext, *this, word_);
     inputContext->commitString(word_);
     auto *state = inputContext->propertyFor(&engine_->factory());
@@ -161,6 +173,7 @@ PinyinPredictDictCandidateWord::PinyinPredictDictCandidateWord(
     : CandidateWord(Text(word)), engine_(engine), word_(std::move(word)) {}
 
 void PinyinPredictDictCandidateWord::select(InputContext *inputContext) const {
+    engine_->flushPendingLearn(inputContext);
     engine_->recordDiagnosticPredictCommit(inputContext, *this, word_);
     inputContext->commitString(word_);
     auto *state = inputContext->propertyFor(&engine_->factory());
@@ -220,7 +233,7 @@ CustomPhraseCandidateWord::CustomPhraseCandidateWord(
 void CustomPhraseCandidateWord::select(InputContext *inputContext) const {
     engine_->recordDiagnosticCandidateSelect(inputContext, *this);
     auto *state = inputContext->propertyFor(&engine_->factory());
-    auto &context = state->context_;
+    auto &context = state->context();
     context.selectCustom(selectLength_, text().toString());
     engine_->updateUI(inputContext);
 }
@@ -259,9 +272,9 @@ void LuaCandidateWord::select(InputContext *inputContext) const {
     engine_->recordDiagnosticCandidateSelect(inputContext, *this);
     auto *state = inputContext->propertyFor(&engine_->factory());
     auto segmentLength =
-        state->context_.size() - state->context_.selectedLength();
+        state->context().size() - state->context().selectedLength();
     segmentLength = std::min(segmentLength, selectLength_);
-    state->context_.selectCustom(segmentLength, word_);
+    state->context().selectCustom(segmentLength, word_);
     engine_->updateUI(inputContext);
 }
 
@@ -288,9 +301,9 @@ void SymbolCandidateWord::select(InputContext *inputContext) const {
     engine_->recordDiagnosticCandidateSelect(inputContext, *this);
     auto *state = inputContext->propertyFor(&engine_->factory());
     auto segmentLength =
-        state->context_.size() - state->context_.selectedLength();
+        state->context().size() - state->context().selectedLength();
     segmentLength = std::min(segmentLength, candidateSegmentLength_);
-    state->context_.selectCustom(segmentLength, symbol_, encodedPinyin_);
+    state->context().selectCustom(segmentLength, symbol_, encodedPinyin_);
     engine_->updateUI(inputContext);
 }
 
@@ -309,7 +322,7 @@ void SpellCandidateWord::select(InputContext *inputContext) const {
     engine_->recordDiagnosticCandidateSelect(inputContext, *this);
     engine_->rewardEnglishPreference(inputContext);
     auto *state = inputContext->propertyFor(&engine_->factory());
-    auto &context = state->context_;
+    auto &context = state->context();
     context.selectCustom(selectLength_, word_);
     engine_->updateUI(inputContext);
 }
@@ -383,7 +396,7 @@ void PinyinCandidateWord::select(InputContext *inputContext) const {
         return;
     }
     auto *state = inputContext->propertyFor(&engine_->factory());
-    auto &context = state->context_;
+    auto &context = state->context();
     if (idx_ >= context.candidatesToCursor().size()) {
         return;
     }
@@ -395,16 +408,16 @@ void PinyinCandidateWord::select(InputContext *inputContext) const {
 
 std::string PinyinCandidateWord::customPhraseString() const {
     auto *state = inputContext_->propertyFor(&engine_->factory());
-    auto &context = state->context_;
+    auto &context = state->context();
     if (idx_ >= context.candidatesToCursor().size()) {
         return "";
     }
     const auto candidatePyLength =
         context.candidatesToCursor()[idx_].sentence().back()->to()->index();
-    const auto selectedLength = state->context_.selectedLength();
-    const auto currentSearch = (state->context_.cursor() == selectedLength)
-                                   ? state->context_.size()
-                                   : state->context_.cursor();
+    const auto selectedLength = state->context().selectedLength();
+    const auto currentSearch = (state->context().cursor() == selectedLength)
+                                   ? state->context().size()
+                                   : state->context().cursor();
     if (currentSearch == candidatePyLength + selectedLength) {
         return text().toString();
     }
@@ -413,7 +426,7 @@ std::string PinyinCandidateWord::customPhraseString() const {
 
 void PinyinCandidateWord::setPinyinInComment() {
     auto *state = inputContext_->propertyFor(&engine_->factory());
-    auto &context = state->context_;
+    auto &context = state->context();
     if (idx_ >= context.candidatesToCursor().size()) {
         return;
     }
@@ -458,14 +471,20 @@ CustomCloudPinyinCandidateWord::CustomCloudPinyinCandidateWord(
 }
 
 void CustomCloudPinyinCandidateWord::select(InputContext *inputContext) const {
-    if ((!filled() || word().empty()) && order() == 0) {
-        auto candidateList = inputContext->inputPanel().candidateList();
-        for (int i = 0; i < candidateList->size(); i++) {
-            if (&candidateList->candidate(i) != this) {
-                candidateList->candidate(i).select(inputContext);
-                return;
+    if (!filled() || word().empty()) {
+        if (order() == 0) {
+            if (auto candidateList =
+                    inputContext->inputPanel().candidateList()) {
+                for (int i = 0; i < candidateList->size(); i++) {
+                    const auto &cand = candidateList->candidate(i);
+                    if (&cand != this && !isUnfilledCloudOrPlaceholder(cand)) {
+                        cand.select(inputContext);
+                        return;
+                    }
+                }
             }
         }
+        return;
     }
     engine_->recordDiagnosticCandidateSelect(inputContext, *this);
     CloudPinyinCandidateWord::select(inputContext);
@@ -578,7 +597,7 @@ void PinyinTabbedCandidateList::buildTabActions() {
     actionIdToCandidates_.clear();
 
     auto *state = inputContext_->propertyFor(&engine_->factory());
-    auto &context = state->context_;
+    auto &context = state->context();
     auto selectedLen = context.selectedLength();
     std::string_view fullInput = context.userInput();
 
@@ -800,7 +819,7 @@ bool PinyinTabbedCandidateList::filter(const CandidateWord &candidate) const {
 
     if (checkedSingleAction_) {
         auto *state = inputContext_->propertyFor(&engine_->factory());
-        auto &context = state->context_;
+        auto &context = state->context();
         if (!isSinglePinyin(context, pinyinCandidate->candidateIndex())) {
             return false;
         }

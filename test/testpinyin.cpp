@@ -401,11 +401,18 @@ void testEnglishFuzzyTranslation(Instance *instance) {
         ic->reset();
         type("detese");
         FCITX_ASSERT(hasNonAscii(firstCandidate()));
-        FCITX_ASSERT(findCandidateOrDie(ic, "detest") > 0);
+        // Non-exact fuzzy English must sit after top-3 Chinese candidates.
+        FCITX_ASSERT(findCandidateOrDie(ic, "detest") >= 3);
         ic->reset();
 
-        // Repeated raw commits are explicit feedback and override the strict
-        // Shuangpin protection. Choosing Chinese later removes one reward.
+        // Uppercase non-exact fuzzy matches (e.g. PYTHNO -> PYTHON) must not
+        // forceFirst ahead of other candidates.
+        type("PYTHNO");
+        FCITX_ASSERT(firstCandidate() != "PYTHON");
+        ic->reset();
+
+        // Adaptive English must NOT override a complete Xiaohe shuangpin code
+        // even after repeated raw commits.
         type("code");
         FCITX_ASSERT(hasNonAscii(firstCandidate()));
         FCITX_ASSERT(findCandidateOrDie(ic, "code") > 0);
@@ -418,24 +425,48 @@ void testEnglishFuzzyTranslation(Instance *instance) {
             }
         }
         type("code");
-        FCITX_ASSERT(firstCandidate() == "code");
-        FCITX_ASSERT(findCandidateOrDie(ic, "云代码") > 0);
+        FCITX_ASSERT(hasNonAscii(firstCandidate()));
+        FCITX_ASSERT(findCandidateOrDie(ic, "code") > 0);
+        ic->reset();
+
+        // Adaptive English still promotes non-complete codes (e.g. "user" in
+        // Xiaohe shuangpin with FuzzyEnglishPromote disabled), and choosing a
+        // full-length Chinese candidate demotes it again.
+        config.setValueByPath("FuzzyEnglishPromote", "False");
+        pinyin->setConfig(config);
+        type("user");
+        FCITX_ASSERT(firstCandidate() == "云用户");
+        for (int i = 0; i < 2; i++) {
+            testfrontend->call<ITestFrontend::pushCommitExpectation>("user");
+            testfrontend->call<ITestFrontend::keyEvent>(uuid, Key("Return"),
+                                                        false);
+            if (i == 0) {
+                type("user");
+            }
+        }
+        type("user");
+        FCITX_ASSERT(firstCandidate() == "user");
+        FCITX_ASSERT(findCandidateOrDie(ic, "云用户") > 0);
         FCITX_ASSERT(ic->inputPanel()
                          .candidateList()
                          ->toBulk()
                          ->candidateFromAll(0)
                          .comment()
-                         .toString() == "(n. 代码)");
+                         .toString() == "(n. 用户)");
+        ic->reset();
 
-        auto *bulk = ic->inputPanel().candidateList()->toBulk();
-        const auto chineseIndex = findCandidateOrDie(ic, "错的");
-        FCITX_ASSERT(chineseIndex > 0);
-        const auto &chinese = bulk->candidateFromAll(chineseIndex);
-        testfrontend->call<ITestFrontend::pushCommitExpectation>(
-            chinese.text().toString());
-        chinese.select(ic);
-        type("code");
+        // Full-pinyin mode: complete full-pinyin codes ("decide" = de'ci'de)
+        // are protected from FuzzyEnglishPromote, while non-pinyin "pythno"
+        // still promotes "python".
+        config.setValueByPath("FuzzyEnglishPromote", "True");
+        pinyin->setConfig(config);
+        instance->setCurrentInputMethod(ic, "pinyin", true);
+        type("decide");
         FCITX_ASSERT(hasNonAscii(firstCandidate()));
+        FCITX_ASSERT(findCandidateOrDie(ic, "decide") > 0);
+        ic->reset();
+        type("pythno");
+        FCITX_ASSERT(firstCandidate() == "python");
         ic->reset();
 
         RawConfig resetConfig;
@@ -1243,7 +1274,11 @@ void testDiagnosticLogging(Instance *instance) {
             FCITX_ASSERT(entry.find("secretapp") == std::string::npos)
                 << "Sensitive IC leaked into diagnostic log: " << entry;
             if (entry.find("\"ev\":\"config\"") != std::string::npos &&
-                entry.find("\"page_size\":5") != std::string::npos) {
+                entry.find("\"page_size\":5") != std::string::npos &&
+                entry.find("\"build_commit\":\"") != std::string::npos &&
+                entry.find("\"symbols_enabled\":true") != std::string::npos &&
+                entry.find("\"shuangpin_typo_correction\":") !=
+                    std::string::npos) {
                 sawConfig = true;
             }
             if (entry.find("\"ev\":\"commit\"") != std::string::npos &&
@@ -1339,6 +1374,133 @@ void testDiagnosticLogging(Instance *instance) {
     });
 }
 
+class MockPlaceholderCandidateWord : public CandidateWord {
+public:
+    explicit MockPlaceholderCandidateWord(std::string text) {
+        setText(Text(std::move(text)));
+        setPlaceHolder(true);
+    }
+
+    void select(InputContext * /*inputContext*/) const override {}
+};
+
+void testDeferredLearningAndPlaceholderGuard(Instance *instance) {
+    instance->eventDispatcher().schedule([instance]() {
+        auto *pinyin = instance->addonManager().addon("pinyin");
+        auto *testfrontend = instance->addonManager().addon("testfrontend");
+        auto uuid =
+            testfrontend->call<ITestFrontend::createInputContext>("testapp");
+        auto *ic = instance->inputContextManager().findByUUID(uuid);
+        FCITX_ASSERT(ic);
+        instance->setCurrentInputMethod(ic, "pinyin", true);
+
+        RawConfig config;
+        config.setValueByPath("DiagnosticLogEnabled", "False");
+        pinyin->setConfig(config);
+        pinyin->setSubConfig("clearalldict", RawConfig());
+
+        const auto type = [&](std::string_view input) {
+            for (const auto key : input) {
+                testfrontend->call<ITestFrontend::keyEvent>(
+                    uuid, Key(std::string(1, key)), false);
+            }
+        };
+
+        // Ensure "你号" is not in dictionary initially.
+        type("nihao");
+        FCITX_ASSERT(findCandidate(ic, "你号") < 0);
+        ic->reset();
+
+        auto commitNiHao = [&]() {
+            type("nihao");
+            testfrontend->call<ITestFrontend::pushCommitExpectation>("你号");
+            findAndSelectCandidate(ic, "你");
+            findAndSelectCandidate(ic, "号");
+        };
+
+        // 1. Immediate BackSpace discards deferred learning.
+        commitNiHao();
+        testfrontend->call<ITestFrontend::keyEvent>(
+            uuid, Key(FcitxKey_BackSpace), false);
+        type("nihao");
+        FCITX_ASSERT(findCandidate(ic, "你号") < 0);
+        ic->reset();
+
+        // 2. Immediate Ctrl+BackSpace discards deferred learning.
+        commitNiHao();
+        testfrontend->call<ITestFrontend::keyEvent>(
+            uuid, Key(FcitxKey_BackSpace, KeyState::Ctrl), false);
+        type("nihao");
+        FCITX_ASSERT(findCandidate(ic, "你号") < 0);
+        ic->reset();
+
+        // 3. Immediate Delete discards deferred learning.
+        commitNiHao();
+        testfrontend->call<ITestFrontend::keyEvent>(uuid, Key(FcitxKey_Delete),
+                                                    false);
+        type("nihao");
+        FCITX_ASSERT(findCandidate(ic, "你号") < 0);
+        ic->reset();
+
+        // 4. Arrow + BackSpace still discards deferred learning.
+        commitNiHao();
+        testfrontend->call<ITestFrontend::keyEvent>(uuid, Key(FcitxKey_Left),
+                                                    false);
+        testfrontend->call<ITestFrontend::keyEvent>(
+            uuid, Key(FcitxKey_BackSpace), false);
+        type("nihao");
+        FCITX_ASSERT(findCandidate(ic, "你号") < 0);
+        ic->reset();
+
+        // 5. Normal commit without BackSpace flushes learning on next input.
+        commitNiHao();
+        type("nihao");
+        FCITX_ASSERT(findCandidate(ic, "你号") >= 0);
+        ic->reset();
+
+        // 5b. save() flushes pending learning so a later BackSpace cannot
+        // discard already-saved learning.
+        pinyin->setSubConfig("clearalldict", RawConfig());
+        commitNiHao();
+        pinyin->save();
+        testfrontend->call<ITestFrontend::keyEvent>(
+            uuid, Key(FcitxKey_BackSpace), false);
+        type("nihao");
+        FCITX_ASSERT(findCandidate(ic, "你号") >= 0);
+        ic->reset();
+
+        // 6. Placeholder candidate guard on '[' / ']' single-char selection.
+        type("nihao");
+        auto *modifiable = ic->inputPanel().candidateList()->toModifiable();
+        FCITX_ASSERT(modifiable);
+        modifiable->insert(0,
+                           std::make_unique<MockPlaceholderCandidateWord>("◒"));
+        ic->inputPanel().candidateList()->toBulkCursor()->setGlobalCursorIndex(
+            0);
+        // Pressing '[' when cursor is at 0 on a placeholder falls back to the
+        // first valid non-placeholder candidate ("你好" -> "你").
+        testfrontend->call<ITestFrontend::pushCommitExpectation>("你");
+        testfrontend->call<ITestFrontend::keyEvent>(uuid, Key("["), false);
+        // After selecting "你", preedit has "hao" remaining; reset and test
+        // non-zero placeholder cursor (ignored).
+        ic->reset();
+        type("nihao");
+        modifiable = ic->inputPanel().candidateList()->toModifiable();
+        FCITX_ASSERT(modifiable);
+        modifiable->insert(1,
+                           std::make_unique<MockPlaceholderCandidateWord>("◒"));
+        ic->inputPanel().candidateList()->toBulkCursor()->setGlobalCursorIndex(
+            1);
+        testfrontend->call<ITestFrontend::keyEvent>(uuid, Key("["), false);
+        // Must NOT commit "◒" and must leave preedit intact.
+        FCITX_ASSERT(!ic->inputPanel().preedit().empty() ||
+                     !ic->inputPanel().clientPreedit().empty());
+        ic->reset();
+
+        pinyin->setSubConfig("clearalldict", RawConfig());
+    });
+}
+
 } // namespace
 
 int main() {
@@ -1371,6 +1533,7 @@ int main() {
     testQuickPhraseTrigger(&instance);
     testVQuickPhraseTrigger(&instance);
     testDiagnosticLogging(&instance);
+    testDeferredLearningAndPlaceholderGuard(&instance);
     testPunctuation(&instance);
     instance.exec();
     endTestEvent.reset();

@@ -36,6 +36,27 @@ option(ENABLE_BROWSER "Enable built-in browser." On)
 option(ENABLE_CLOUDPINYIN "Build cloud pinyin addon" On)
 option(ENABLE_DATA "Build data" On)
 option(ENABLE_TOOLS "Build tools" On)
+set(FCITX5_CHINESE_ADDONS_BUILD_COMMIT "" CACHE STRING "Git short commit hash embedded into diagnostic config logs.")
+
+if (NOT FCITX5_CHINESE_ADDONS_BUILD_COMMIT)
+    find_package(Git QUIET)
+    if (GIT_FOUND)
+        execute_process(
+            COMMAND "${GIT_EXECUTABLE}" rev-parse --short HEAD
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+            OUTPUT_VARIABLE _fcitx5_git_short_sha
+            RESULT_VARIABLE _fcitx5_git_result
+            OUTPUT_STRIP_TRAILING_WHITESPACE
+            ERROR_QUIET
+        )
+        if (_fcitx5_git_result EQUAL 0 AND _fcitx5_git_short_sha)
+            set(FCITX5_CHINESE_ADDONS_BUILD_COMMIT "${_fcitx5_git_short_sha}")
+        endif()
+    endif()
+    if (NOT FCITX5_CHINESE_ADDONS_BUILD_COMMIT)
+        set(FCITX5_CHINESE_ADDONS_BUILD_COMMIT "unknown")
+    endif()
+endif()
 
 if (ENABLE_OPENCC)
     find_package(OpenCC 1.0.1 REQUIRED)

@@ -295,6 +295,53 @@ void testKeyTraceAndSnapshots(const std::filesystem::path &baseDir) {
     FCITX_ASSERT(lines[0].find("\"t\":\"拟\"") != std::string::npos);
 }
 
+void testConfigEventFields(const std::filesystem::path &baseDir) {
+    const auto logPath = baseDir / "config" / "diagnostic.jsonl";
+    AccuracyLogger logger(logPath);
+    logger.configure(true, 65536, false);
+
+    DiagnosticConfigEvent cfg;
+    cfg.buildCommit = "195f4e6";
+    cfg.shuangpin = "Xiaohe";
+    cfg.pageSize = 7;
+    cfg.partialFinal = true;
+    cfg.correction = "None";
+    cfg.fuzzyFlags = {"VE_UE", "PartialFinal"};
+    cfg.fuzzyEn = true;
+    cfg.fuzzyEnPromote = true;
+    cfg.fuzzyEnMinLen = 4;
+    cfg.adaptiveEn = true;
+    cfg.adaptiveEnThreshold = 3;
+    cfg.symbolsEnabled = false;
+    cfg.shuangpinTypoCorrection = true;
+    cfg.cloudEn = true;
+    cfg.cloudIdx = 2;
+    cfg.nbest = 1;
+    logger.logConfig(cfg);
+
+    DiagnosticConfigEvent fallbackCfg;
+    fallbackCfg.shuangpin = "Ziranma";
+    fallbackCfg.symbolsEnabled = true;
+    fallbackCfg.shuangpinTypoCorrection = false;
+    logger.logConfig(fallbackCfg);
+
+    const auto lines = readLines(logPath);
+    FCITX_ASSERT(lines.size() == 2);
+    FCITX_ASSERT(lines[0].find("\"ev\":\"config\"") != std::string::npos);
+    FCITX_ASSERT(lines[0].find("\"build_commit\":\"195f4e6\"") !=
+                 std::string::npos);
+    FCITX_ASSERT(lines[0].find("\"symbols_enabled\":false") !=
+                 std::string::npos);
+    FCITX_ASSERT(lines[0].find("\"shuangpin_typo_correction\":true") !=
+                 std::string::npos);
+    FCITX_ASSERT(lines[1].find("\"build_commit\":\"unknown\"") !=
+                 std::string::npos);
+    FCITX_ASSERT(lines[1].find("\"symbols_enabled\":true") !=
+                 std::string::npos);
+    FCITX_ASSERT(lines[1].find("\"shuangpin_typo_correction\":false") !=
+                 std::string::npos);
+}
+
 } // namespace
 
 int main() {
@@ -308,6 +355,7 @@ int main() {
     testPermissionsAndRotation(baseDir);
     testRedactionMode(baseDir);
     testKeyTraceAndSnapshots(baseDir);
+    testConfigEventFields(baseDir);
 
     std::filesystem::remove_all(baseDir, ec);
     return 0;

@@ -266,6 +266,56 @@ bool isCompleteShuangpinCode(std::string_view input,
     return true;
 }
 
+bool isCompleteFullPinyinCode(std::string_view input) {
+    if (input.empty()) {
+        return false;
+    }
+    const size_t n = input.size();
+    std::vector<bool> dp(n + 1, false);
+    dp[0] = true;
+    for (size_t i = 0; i < n; ++i) {
+        if (!dp[i]) {
+            continue;
+        }
+        const size_t maxLen = std::min<size_t>(6, n - i);
+        for (size_t len = 1; len <= maxLen; ++len) {
+            if (dp[i + len]) {
+                continue;
+            }
+            const auto syls = libime::PinyinEncoder::stringToSyllables(
+                input.substr(i, len), libime::PinyinFuzzyFlag::None);
+            const bool validComplete =
+                std::ranges::any_of(syls, [](const auto &entry) {
+                    return std::ranges::any_of(
+                        entry.second, [&](const auto &finalEntry) {
+                            const auto final = finalEntry.first;
+                            return final != libime::PinyinFinal::Invalid &&
+                                   !libime::PinyinEncoder::isFinalLetter(
+                                       final) &&
+                                   libime::PinyinEncoder::isValidInitialFinal(
+                                       entry.first, final);
+                        });
+                });
+            if (validComplete) {
+                dp[i + len] = true;
+            }
+        }
+    }
+    return dp[n];
+}
+
+int64_t monotonicNowMs() {
+    return static_cast<int64_t>(now(CLOCK_MONOTONIC) / 1000);
+}
+
+std::unique_ptr<libime::PinyinContext> makePinyinContext(libime::PinyinIME *ime,
+                                                         bool useShuangpin) {
+    auto ctx = std::make_unique<libime::PinyinContext>(ime);
+    ctx->setMaxSentenceLength(35);
+    ctx->setUseShuangpin(useShuangpin);
+    return ctx;
+}
+
 bool hasUniqueNearEnglish(std::string_view input,
                           const std::vector<std::string> &results) {
     const auto normalizedInput = lowercaseAscii(input);
@@ -466,15 +516,72 @@ ClassifiedCandidate classifyCandidate(const CandidateWord &candidate) {
 
 } // namespace
 
-PinyinState::PinyinState(PinyinEngine *engine) : context_(engine->ime()) {
-    context_.setMaxSentenceLength(35);
+PinyinState::PinyinState(PinyinEngine *engine)
+    : context_(makePinyinContext(engine->ime(), false)) {}
+
+void PinyinEngine::flushPendingLearn(InputContext *inputContext) const {
+    if (!inputContext) {
+        return;
+    }
+    flushPendingLearn(inputContext->propertyFor(&factory_));
+}
+
+void PinyinEngine::flushPendingLearn(PinyinState *state) const {
+    if (!state) {
+        return;
+    }
+    if (state->pendingLearnContext_) {
+        if (state->pendingLearnContext_->selected()) {
+            state->pendingLearnContext_->learn();
+        }
+        state->pendingLearnContext_.reset();
+    }
+    if (state->pendingCloudLearn_) {
+        try {
+            if (!state->pendingCloudLearn_->dictPinyin.empty() &&
+                !state->pendingCloudLearn_->dictWord.empty()) {
+                ime_->dict()->addWord(libime::PinyinDictionary::UserDict,
+                                      state->pendingCloudLearn_->dictPinyin,
+                                      state->pendingCloudLearn_->dictWord);
+            }
+            if (!state->pendingCloudLearn_->historyWords.empty()) {
+                ime_->model()->history().addWithCode(
+                    state->pendingCloudLearn_->historyWords);
+            }
+        } catch (const std::exception &e) {
+            PINYIN_DEBUG() << "Failed to flush cloudpinyin learn: " << e.what();
+        }
+        state->pendingCloudLearn_.reset();
+    }
+    state->pendingLearnTimestampMs_ = 0;
+    state->pendingLearnPrevContextWords_.clear();
+}
+
+void PinyinEngine::discardPendingLearn(PinyinState *state,
+                                       bool restoreContextWords) const {
+    if (!state) {
+        return;
+    }
+    state->pendingLearnContext_.reset();
+    state->pendingCloudLearn_.reset();
+    state->pendingLearnTimestampMs_ = 0;
+    if (restoreContextWords) {
+        if (*config_.keepCurrentContext &&
+            !state->pendingLearnPrevContextWords_.empty()) {
+            state->context().setContextWordsWithPinyin(
+                state->pendingLearnPrevContextWords_);
+        } else {
+            state->context().clearContextWords();
+        }
+    }
+    state->pendingLearnPrevContextWords_.clear();
 }
 
 void PinyinEngine::initPredict(InputContext *inputContext) {
     auto *state = inputContext->propertyFor(&factory_);
     // clear state no matter what.
     state->predictWords_.reset();
-    auto &context = state->context_;
+    auto &context = state->context();
     auto lmState = context.state();
     auto selected = context.selectedWordsWithPinyin();
     if (*config_.keepCurrentContext) {
@@ -508,7 +615,7 @@ void PinyinEngine::updatePredict(InputContext *inputContext) {
     auto *state = inputContext->propertyFor(&factory_);
     assert(state->predictWords_.has_value());
     if (*config_.keepCurrentContext) {
-        state->context_.setContextWordsWithPinyin(*state->predictWords_);
+        state->context().setContextWordsWithPinyin(*state->predictWords_);
     }
     auto words =
         prediction_.predict(ime_->model()->nullState(), *state->predictWords_,
@@ -558,7 +665,7 @@ std::pair<Text, Text> PinyinEngine::preedit(InputContext *inputContext) const {
             ? *config_.preeditMode
             : PreeditMode::No;
     // Use const ref to avoid accidentally change anything.
-    const auto &context = state->context_;
+    const auto &context = state->context();
     auto preeditWithCursor = context.preeditWithCursor();
     // client preedit can be empty/pinyin/preview depends on config
     Text clientPreedit;
@@ -599,7 +706,7 @@ std::string
 PinyinEngine::preeditCommitString(InputContext *inputContext) const {
     auto *state = inputContext->propertyFor(&factory_);
     // Use const ref to avoid accidentally change anything.
-    const auto &context = state->context_;
+    const auto &context = state->context();
 
     const auto &userInput = context.userInput();
     const auto selectedLength = context.selectedLength();
@@ -675,14 +782,13 @@ void PinyinEngine::updateUI(InputContext *inputContext) {
     }
     inputContext->inputPanel().reset();
     // Use const ref to avoid accidentally change anything.
-    const auto &context = state->context_;
+    const auto &context = state->context();
     if (context.selected()) {
+        flushPendingLearn(state);
         auto sentence = context.sentence();
         const bool sensitive = inputContext->capabilityFlags().testAny(
             CapabilityFlag::PasswordOrSensitive);
-        if (!sensitive) {
-            state->context_.learn();
-        }
+        const auto prevContextWords = context.contextWordsWithPinyin();
         if (accuracyLogger_.enabled()) {
             if (sensitive) {
                 state->diag_.clearAll();
@@ -738,7 +844,19 @@ void PinyinEngine::updateUI(InputContext *inputContext) {
         inputContext->updatePreedit();
         inputContext->updateUserInterface(UserInterfaceComponent::InputPanel);
         initPredict(inputContext);
-        state->context_.clear();
+        if (!sensitive) {
+            const bool useSp = state->context().useShuangpin();
+            auto nextContextWords = state->context().contextWordsWithPinyin();
+            state->pendingLearnContext_ = std::move(state->context_);
+            state->pendingLearnTimestampMs_ = monotonicNowMs();
+            state->pendingLearnPrevContextWords_ = prevContextWords;
+            state->context_ = makePinyinContext(ime_.get(), useSp);
+            if (*config_.keepCurrentContext && !nextContextWords.empty()) {
+                state->context_->setContextWordsWithPinyin(nextContextWords);
+            }
+        } else {
+            state->context().clear();
+        }
         state->diag_.resetComposition();
         return;
     }
@@ -837,7 +955,7 @@ void PinyinEngine::updateUI(InputContext *inputContext) {
         /// }}}
 
         /// Create spell candidate {{{
-        auto [parsedPy, parsedPyCursor] = state->context_.preeditWithCursor(
+        auto [parsedPy, parsedPyCursor] = state->context().preeditWithCursor(
             libime::PinyinPreeditMode::RawText);
         if (*config_.spellEnabled && spell() &&
             parsedPyCursor >= selectedSentence.size() &&
@@ -887,6 +1005,11 @@ void PinyinEngine::updateUI(InputContext *inputContext) {
                     });
                 }
 
+                const bool hasExactEnglish =
+                    std::ranges::any_of(results, [&](const auto &result) {
+                        return lowercaseAscii(result) == normalizedInput;
+                    });
+
                 // Our hint doesn't work well with mixed case, so, always put a
                 // word as is.
                 if (hasUpper && !pyBeforeCursor.empty()) {
@@ -900,34 +1023,45 @@ void PinyinEngine::updateUI(InputContext *inputContext) {
                     }
                 }
 
-                const bool hasExactEnglish =
-                    std::ranges::any_of(results, [&](const auto &result) {
-                        return lowercaseAscii(result) == normalizedInput;
-                    });
                 const auto shuangpinProfile = ime_->shuangpinProfile();
                 const bool completeShuangpinCode =
                     context.useShuangpin() && shuangpinProfile &&
                     isCompleteShuangpinCode(pyBeforeCursor, *shuangpinProfile);
-                const bool adaptivePromotion =
-                    adaptiveEnglish && hasExactEnglish;
+                const bool completeFullPinyinCode =
+                    !context.useShuangpin() && !pinyinCandidates.empty() &&
+                    pinyinCandidates.front().sentence().back()->to()->index() ==
+                        pyBeforeCursor.size() &&
+                    isCompleteFullPinyinCode(pyBeforeCursor);
+                const bool upperPromotion = hasUpper && hasExactEnglish;
+                const bool adaptivePromotion = adaptiveEnglish &&
+                                               hasExactEnglish &&
+                                               !completeShuangpinCode;
                 const bool fuzzyPromotion =
                     canUseFuzzyEnglish && *config_.fuzzyEnglishPromote &&
-                    !completeShuangpinCode &&
+                    !completeShuangpinCode && !completeFullPinyinCode &&
                     hasUniqueNearEnglish(pyBeforeCursor, results);
                 int position =
-                    hasUpper || adaptivePromotion || fuzzyPromotion ? 0 : 1;
+                    (upperPromotion || adaptivePromotion || fuzzyPromotion)
+                        ? 0
+                        : (hasExactEnglish ? 1 : 3);
                 if (useEnglishPolicy && results.size() > candidateLimit) {
                     results.resize(candidateLimit);
                 }
                 bool firstSpellResult = true;
+                bool forcedFirstAssigned = false;
                 for (const auto &result : results) {
                     if (customCandidateMap.contains(result)) {
                         continue;
                     }
+                    const bool exactMatch =
+                        lowercaseAscii(result) == normalizedInput;
                     const bool forceFirst =
-                        (adaptivePromotion &&
-                         lowercaseAscii(result) == normalizedInput) ||
-                        ((hasUpper || fuzzyPromotion) && firstSpellResult);
+                        (((adaptivePromotion || upperPromotion) && exactMatch &&
+                          !forcedFirstAssigned) ||
+                         (fuzzyPromotion && firstSpellResult));
+                    if (forceFirst) {
+                        forcedFirstAssigned = true;
+                    }
                     const auto order =
                         CandidateOrder{static_cast<size_t>(position++),
                                        customCandidateMap.size()};
@@ -1516,7 +1650,7 @@ void PinyinEngine::rewardEnglishPreference(InputContext *inputContext) {
         return;
     }
     auto *state = inputContext->propertyFor(&factory_);
-    const auto &context = state->context_;
+    const auto &context = state->context();
     if (context.selectedLength() != 0 ||
         !isAsciiEnglishWord(context.userInput())) {
         return;
@@ -1532,7 +1666,7 @@ void PinyinEngine::penalizeEnglishPreference(InputContext *inputContext,
         return;
     }
     auto *state = inputContext->propertyFor(&factory_);
-    const auto &context = state->context_;
+    const auto &context = state->context();
     if (context.selectedLength() != 0 || selectLength < context.size()) {
         return;
     }
@@ -1756,14 +1890,16 @@ void PinyinEngine::activate(const fcitx::InputMethodEntry &entry,
     inputContext->statusArea().addAction(StatusGroup::InputMethod,
                                          &predictionAction_);
     auto *state = inputContext->propertyFor(&factory_);
-    state->context_.setUseShuangpin(entry.uniqueName() == "shuangpin");
+    flushPendingLearn(state);
+    state->context().setUseShuangpin(entry.uniqueName() == "shuangpin");
     // TODO: use surrouding to re-build context.
-    state->context_.clearContextWords();
+    state->context().clearContextWords();
 }
 
 void PinyinEngine::deactivate(const fcitx::InputMethodEntry &entry,
                               fcitx::InputContextEvent &event) {
     auto *inputContext = event.inputContext();
+    flushPendingLearn(inputContext);
     do {
         if (event.type() != EventType::InputContextSwitchInputMethod) {
             break;
@@ -1774,7 +1910,7 @@ void PinyinEngine::deactivate(const fcitx::InputMethodEntry &entry,
             if (!phrase.empty() && accuracyLogger_.enabled()) {
                 DiagnosticCommitEvent ev;
                 ev.app = inputContext->program();
-                ev.shuangpin = state->context_.useShuangpin();
+                ev.shuangpin = state->context().useShuangpin();
                 ev.trigger = "deactivate";
                 ev.raw = phrase;
                 ev.seg = phrase;
@@ -1800,7 +1936,7 @@ void PinyinEngine::deactivate(const fcitx::InputMethodEntry &entry,
             break;
         }
 
-        if (state->context_.empty()) {
+        if (state->context().empty()) {
             break;
         }
 
@@ -1810,12 +1946,12 @@ void PinyinEngine::deactivate(const fcitx::InputMethodEntry &entry,
             if (accuracyLogger_.enabled()) {
                 DiagnosticCommitEvent ev;
                 ev.app = inputContext->program();
-                ev.shuangpin = state->context_.useShuangpin();
+                ev.shuangpin = state->context().useShuangpin();
                 ev.trigger = "deactivate";
-                ev.raw = state->context_.userInput();
+                ev.raw = state->context().userInput();
                 ev.seg = !state->diag_.initialSeg.empty()
                              ? state->diag_.initialSeg
-                             : state->context_.preedit(
+                             : state->context().preedit(
                                    libime::PinyinPreeditMode::RawText);
                 ev.text = text;
                 ev.len = AccuracyLogger::utf8Length(text);
@@ -1834,16 +1970,16 @@ void PinyinEngine::deactivate(const fcitx::InputMethodEntry &entry,
             break;
         }
         case SwitchInputMethodBehavior::CommitDefault: {
-            auto text = state->context_.sentence();
+            auto text = state->context().sentence();
             if (accuracyLogger_.enabled()) {
                 DiagnosticCommitEvent ev;
                 ev.app = inputContext->program();
-                ev.shuangpin = state->context_.useShuangpin();
+                ev.shuangpin = state->context().useShuangpin();
                 ev.trigger = "deactivate";
-                ev.raw = state->context_.userInput();
+                ev.raw = state->context().userInput();
                 ev.seg = !state->diag_.initialSeg.empty()
                              ? state->diag_.initialSeg
-                             : state->context_.preedit(
+                             : state->context().preedit(
                                    libime::PinyinPreeditMode::RawText);
                 ev.text = text;
                 ev.len = AccuracyLogger::utf8Length(text);
@@ -2036,7 +2172,7 @@ void PinyinEngine::commitEnglishPhrase(InputContext *inputContext,
             }
             DiagnosticCommitEvent ev;
             ev.app = inputContext->program();
-            ev.shuangpin = state->context_.useShuangpin();
+            ev.shuangpin = state->context().useShuangpin();
             ev.trigger = "en_phrase";
             ev.raw = rawPhrase;
             ev.seg = rawPhrase;
@@ -2094,7 +2230,7 @@ bool PinyinEngine::startEnglishPhrase(KeyEvent &event) {
     auto *state = inputContext->propertyFor(&factory_);
     if (!*config_.englishExpansionEnabled || !*config_.englishPhraseEnabled ||
         englishExpansions_.empty() || state->mode_ != PinyinMode::Normal ||
-        state->context_.empty() ||
+        state->context().empty() ||
         !event.key().checkKeyList(*config_.currentCandidate)) {
         return false;
     }
@@ -2113,7 +2249,7 @@ bool PinyinEngine::startEnglishPhrase(KeyEvent &event) {
     }
 
     rewardEnglishPreference(inputContext);
-    state->context_.clear();
+    state->context().clear();
     state->mode_ = PinyinMode::EnglishPhrase;
     state->englishPhraseAccepted_ = word;
     state->englishPhraseCurrent_.clear();
@@ -2227,7 +2363,7 @@ bool PinyinEngine::showEnglishExpansionCandidates(InputContext *inputContext) {
     if (fromPhrase) {
         source = englishPhraseText(*state);
     } else {
-        if (state->mode_ != PinyinMode::Normal || state->context_.empty()) {
+        if (state->mode_ != PinyinMode::Normal || state->context().empty()) {
             return false;
         }
         auto candidateList = inputContext->inputPanel().candidateList();
@@ -2378,7 +2514,7 @@ void PinyinEngine::selectEnglishExpansionCandidate(InputContext *inputContext,
         if (accuracyLogger_.enabled()) {
             DiagnosticCommitEvent ev;
             ev.app = inputContext->program();
-            ev.shuangpin = state->context_.useShuangpin();
+            ev.shuangpin = state->context().useShuangpin();
             ev.trigger = "en_expand";
             ev.raw = phraseRaw;
             ev.seg = phraseRaw;
@@ -2403,7 +2539,7 @@ void PinyinEngine::selectEnglishExpansionCandidate(InputContext *inputContext,
         doReset(inputContext);
         return;
     }
-    auto &context = state->context_;
+    auto &context = state->context();
     auto segmentLength = context.size() - context.selectedLength();
     segmentLength = std::min(segmentLength, selectLength);
     if (segmentLength == 0) {
@@ -2421,7 +2557,7 @@ bool PinyinEngine::showChineseEnglishCandidates(InputContext *inputContext) {
     if (!*config_.chineseEnglishEnabled ||
         chineseEnglishTranslations_.empty() ||
         state->mode_ != PinyinMode::Normal || state->predictWords_ ||
-        state->context_.empty()) {
+        state->context().empty()) {
         return false;
     }
 
@@ -2584,7 +2720,7 @@ void PinyinEngine::selectChineseEnglishCandidate(InputContext *inputContext,
     if (accuracyLogger_.enabled()) {
         state->diag_.inFlightAct = "zh_en";
     }
-    auto &context = state->context_;
+    auto &context = state->context();
     auto segmentLength = context.size() - context.selectedLength();
     segmentLength = std::min(segmentLength, selectLength);
     if (segmentLength == 0) {
@@ -2873,9 +3009,9 @@ void PinyinEngine::updateForgetCandidate(InputContext *inputContext) {
         if (const auto *pyCandidate =
                 dynamic_cast<const PinyinCandidateWord *>(&candidate)) {
             if (static_cast<size_t>(pyCandidate->candidateIndex()) >=
-                    state->context_.candidatesToCursor().size() ||
-                state->context_
-                    .candidateFullPinyin(state->context_.candidatesToCursor()
+                    state->context().candidatesToCursor().size() ||
+                state->context()
+                    .candidateFullPinyin(state->context().candidatesToCursor()
                                              [pyCandidate->candidateIndex()])
                     .empty()) {
                 continue;
@@ -2913,10 +3049,10 @@ void PinyinEngine::resetForgetCandidate(InputContext *inputContext) const {
 void PinyinEngine::forgetCandidate(InputContext *inputContext, size_t index) {
     auto *state = inputContext->propertyFor(&factory_);
 
-    const std::string currentInput = state->context_.userInput();
+    const std::string currentInput = state->context().userInput();
 
-    if (index < state->context_.candidatesToCursor().size()) {
-        const auto &sentence = state->context_.candidatesToCursor()[index];
+    if (index < state->context().candidatesToCursor().size()) {
+        const auto &sentence = state->context().candidatesToCursor()[index];
         if (accuracyLogger_.enabled() && !isDiagnosticSensitive(inputContext)) {
             int rank = static_cast<int>(index);
             auto candList = state->forgetCandidateList_
@@ -2944,18 +3080,18 @@ void PinyinEngine::forgetCandidate(InputContext *inputContext, size_t index) {
         }
         // If this is a word, remove it from user dict.
         if (sentence.size() == 1) {
-            auto py = state->context_.candidateFullPinyin(index);
-            state->context_.ime()->dict()->removeWord(
+            auto py = state->context().candidateFullPinyin(index);
+            state->context().ime()->dict()->removeWord(
                 libime::PinyinDictionary::UserDict, py, sentence.toString());
         }
         for (const auto &word : sentence.sentence()) {
-            state->context_.ime()->model()->history().forget(word->word());
+            state->context().ime()->model()->history().forget(word->word());
         }
     }
     resetForgetCandidate(inputContext);
     doReset(inputContext);
 
-    state->context_.type(currentInput);
+    state->context().type(currentInput);
     updateUI(inputContext);
 }
 
@@ -2980,7 +3116,7 @@ void PinyinEngine::saveCustomPhrase() {
 void PinyinEngine::pinCustomPhrase(InputContext *inputContext,
                                    const std::string &customPhrase) {
     auto *state = inputContext->propertyFor(&factory_);
-    auto &context = state->context_;
+    auto &context = state->context();
     // Precompute some values.
     const auto selectedLength = context.selectedLength();
     const auto pyLength = context.cursor() > selectedLength
@@ -2997,7 +3133,7 @@ void PinyinEngine::pinCustomPhrase(InputContext *inputContext,
 void PinyinEngine::deleteCustomPhrase(InputContext *inputContext,
                                       const std::string &customPhrase) {
     auto *state = inputContext->propertyFor(&factory_);
-    auto &context = state->context_;
+    auto &context = state->context();
     // Precompute some values.
     const auto selectedLength = context.selectedLength();
     const auto pyLength = context.cursor() > selectedLength
@@ -3169,13 +3305,13 @@ bool PinyinEngine::handlePunc(KeyEvent &event,
     // until "ni", instead of "n". which means you are not inserting "," between
     // n & i. Thus, let's just make it select the default candidate.
     // Also, it can not work with punctuation candidate, or type punc in pair.
-    if (!state->context_.empty()) {
+    if (!state->context().empty()) {
         event.filterAndAccept();
         return true;
     }
     // It's a key not handled by engine, just clear the word context.
     // Need to do after candidate selection, so the context is properly reset.
-    state->context_.clearContextWords();
+    state->context().clearContextWords();
 
     std::string punc;
     std::string puncAfter;
@@ -3364,6 +3500,8 @@ std::optional<int> classifyEmptyPostEditKey(const Key &key) {
     return std::nullopt;
 }
 
+bool isDeletionPostEditKind(int kind) { return kind >= 0 && kind <= 3; }
+
 } // namespace
 
 void PinyinEngine::keyEvent(const InputMethodEntry &entry, KeyEvent &event) {
@@ -3518,30 +3656,30 @@ void PinyinEngine::keyEvent(const InputMethodEntry &entry, KeyEvent &event) {
 
     auto checkSp = [this, &keyChr](const KeyEvent &event, PinyinState *state) {
         auto shuangpinProfile = ime_->shuangpinProfile();
-        if (!state->context_.useShuangpin() || !shuangpinProfile ||
+        if (!state->context().useShuangpin() || !shuangpinProfile ||
             !event.key().isSimple()) {
             return false;
         }
         // event.key().isSimple() make sure the return value is within range of
         // char.
         char chr = keyChr.get();
-        return (!state->context_.empty() &&
+        return (!state->context().empty() &&
                 shuangpinProfile->validInput().contains(chr)) ||
-               (state->context_.empty() &&
+               (state->context().empty() &&
                 shuangpinProfile->validInitial().contains(chr));
     };
 
     if (!event.key().hasModifier() && quickphrase() &&
         !quickphraseTriggerRegex_.empty() && !keyStr.get().empty() &&
-        state->context_.selectedLength() == 0 &&
-        state->context_.cursor() == state->context_.size()) {
+        state->context().selectedLength() == 0 &&
+        state->context().cursor() == state->context().size()) {
         std::string text =
-            stringutils::concat(state->context_.userInput(), keyStr.get());
+            stringutils::concat(state->context().userInput(), keyStr.get());
         for (const auto &reg : quickphraseTriggerRegex_) {
             if (std::regex_search(text, reg,
                                   std::regex_constants::match_default)) {
                 // Keep the current state before reset.
-                const std::string origin = state->context_.userInput();
+                const std::string origin = state->context().userInput();
                 doReset(inputContext);
                 quickphrase()->call<IQuickPhrase::trigger>(inputContext, "", "",
                                                            "", "", Key());
@@ -3551,7 +3689,7 @@ void PinyinEngine::keyEvent(const InputMethodEntry &entry, KeyEvent &event) {
                         if (this->instance()->inputMethodEngine(ic) == this) {
                             auto *state = ic->propertyFor(&factory_);
                             doReset(ic);
-                            state->context_.type(origin);
+                            state->context().type(origin);
                             updateUI(ic);
                         }
                     });
@@ -3561,15 +3699,29 @@ void PinyinEngine::keyEvent(const InputMethodEntry &entry, KeyEvent &event) {
         }
     }
 
-    const bool wasEmpty = state->context_.empty();
+    const bool wasEmpty = state->context().empty();
+    if (wasEmpty && state->hasPendingLearn()) {
+        const int64_t elapsedMs =
+            monotonicNowMs() - state->pendingLearnTimestampMs_;
+        const auto postKind = classifyEmptyPostEditKey(event.key());
+        if (elapsedMs < 0 || elapsedMs > PendingLearnWindowMs) {
+            flushPendingLearn(state);
+        } else if (postKind.has_value() && isDeletionPostEditKind(*postKind)) {
+            if (!(lastIsPunc && event.key().check(FcitxKey_BackSpace))) {
+                discardPendingLearn(state, true);
+            }
+        } else if (!postKind.has_value()) {
+            flushPendingLearn(state);
+        }
+    }
     bool handledEmptyBs = false;
     if (event.key().isLAZ() || event.key().isUAZ() ||
-        (event.key().check(FcitxKey_apostrophe) && !state->context_.empty()) ||
+        (event.key().check(FcitxKey_apostrophe) && !state->context().empty()) ||
         checkSp(event, state)) {
         // first v, use it to trigger quickphrase
         if (*config_.useVAsQuickphrase && quickphrase() &&
-            state->context_.empty()) {
-            const bool isSp = state->context_.useShuangpin();
+            state->context().empty()) {
+            const bool isSp = state->context().useShuangpin();
             if ((event.key().check(FcitxKey_v) && !isSp) ||
                 (event.key().check(FcitxKey_V) && isSp)) {
                 closeDiagnosticPostBs(inputContext, "other_key", true);
@@ -3584,7 +3736,7 @@ void PinyinEngine::keyEvent(const InputMethodEntry &entry, KeyEvent &event) {
             }
         }
         event.filterAndAccept();
-        if (!state->context_.type(keyStr.get())) {
+        if (!state->context().type(keyStr.get())) {
             return;
         }
         if (wasEmpty && state->diag_.postBsActive) {
@@ -3603,11 +3755,11 @@ void PinyinEngine::keyEvent(const InputMethodEntry &entry, KeyEvent &event) {
                 closeDiagnosticPostBs(inputContext, "other_key", true);
             }
         }
-    } else if (!state->context_.empty()) {
+    } else if (!state->context().empty()) {
         // key to handle when it is not empty.
         if (event.key().check(FcitxKey_BackSpace)) {
-            const std::string beforeInput = state->context_.userInput();
-            const size_t beforeSelected = state->context_.selectedLength();
+            const std::string beforeInput = state->context().userInput();
+            const size_t beforeSelected = state->context().selectedLength();
             if (accuracyLogger_.enabled() &&
                 !isDiagnosticSensitive(inputContext)) {
                 if (*config_.useBackSpaceToUnselect && beforeSelected > 0) {
@@ -3619,61 +3771,61 @@ void PinyinEngine::keyEvent(const InputMethodEntry &entry, KeyEvent &event) {
                 }
             }
             if (*config_.useBackSpaceToUnselect &&
-                state->context_.selectedLength()) {
-                state->context_.cancel();
+                state->context().selectedLength()) {
+                state->context().cancel();
             } else {
-                state->context_.backspace();
+                state->context().backspace();
             }
             if (accuracyLogger_.enabled() &&
                 !isDiagnosticSensitive(inputContext)) {
-                if (state->context_.selectedLength() < beforeSelected) {
+                if (state->context().selectedLength() < beforeSelected) {
                     state->diag_.preeditUnselect++;
                     if (!state->diag_.segments.empty()) {
                         state->diag_.segments.pop_back();
                     }
-                } else if (state->context_.userInput() != beforeInput) {
+                } else if (state->context().userInput() != beforeInput) {
                     state->diag_.preeditBs++;
                     if (state->diag_.preeditEdits.size() <
                         AccuracyLogger::MaxPreeditEdits) {
                         state->diag_.preeditEdits.push_back(
-                            {beforeInput, state->context_.userInput()});
+                            {beforeInput, state->context().userInput()});
                     }
                 }
             }
-            if (state->context_.empty()) {
+            if (state->context().empty()) {
                 state->diag_.resetComposition();
             }
             event.filterAndAccept();
         } else if (event.key().check(FcitxKey_Delete) ||
                    event.key().check(FcitxKey_KP_Delete)) {
-            const std::string beforeInput = state->context_.userInput();
+            const std::string beforeInput = state->context().userInput();
             if (accuracyLogger_.enabled() &&
                 !isDiagnosticSensitive(inputContext) &&
-                state->context_.cursor() < state->context_.size()) {
+                state->context().cursor() < state->context().size()) {
                 state->diag_.inFlightAct = "bs";
                 recordDiagnosticSnapshot(inputContext, "before_bs");
             }
-            state->context_.del();
+            state->context().del();
             if (accuracyLogger_.enabled() &&
                 !isDiagnosticSensitive(inputContext) &&
-                state->context_.userInput() != beforeInput) {
+                state->context().userInput() != beforeInput) {
                 state->diag_.preeditBs++;
                 if (state->diag_.preeditEdits.size() <
                     AccuracyLogger::MaxPreeditEdits) {
                     state->diag_.preeditEdits.push_back(
-                        {beforeInput, state->context_.userInput()});
+                        {beforeInput, state->context().userInput()});
                 }
             }
-            if (state->context_.empty()) {
+            if (state->context().empty()) {
                 state->diag_.resetComposition();
             }
             event.filterAndAccept();
         } else if (event.key().check(FcitxKey_BackSpace, KeyState::Ctrl)) {
-            const std::string beforeInput = state->context_.userInput();
-            const size_t beforeSelected = state->context_.selectedLength();
+            const std::string beforeInput = state->context().userInput();
+            const size_t beforeSelected = state->context().selectedLength();
             if (accuracyLogger_.enabled() &&
                 !isDiagnosticSensitive(inputContext)) {
-                if (state->context_.cursor() == beforeSelected &&
+                if (state->context().cursor() == beforeSelected &&
                     beforeSelected > 0) {
                     state->diag_.inFlightAct = "unselect";
                     recordDiagnosticSnapshot(inputContext, "before_unselect");
@@ -3682,136 +3834,139 @@ void PinyinEngine::keyEvent(const InputMethodEntry &entry, KeyEvent &event) {
                     recordDiagnosticSnapshot(inputContext, "before_bs");
                 }
             }
-            if (state->context_.cursor() == state->context_.selectedLength()) {
-                state->context_.cancel();
+            if (state->context().cursor() ==
+                state->context().selectedLength()) {
+                state->context().cancel();
             }
-            auto cursor = state->context_.pinyinBeforeCursor();
+            auto cursor = state->context().pinyinBeforeCursor();
             if (cursor >= 0) {
-                state->context_.erase(cursor, state->context_.cursor());
+                state->context().erase(cursor, state->context().cursor());
             }
             if (accuracyLogger_.enabled() &&
                 !isDiagnosticSensitive(inputContext)) {
-                if (state->context_.selectedLength() < beforeSelected) {
+                if (state->context().selectedLength() < beforeSelected) {
                     state->diag_.preeditUnselect++;
                     if (!state->diag_.segments.empty()) {
                         state->diag_.segments.pop_back();
                     }
                 }
-                if (state->context_.userInput() != beforeInput) {
+                if (state->context().userInput() != beforeInput) {
                     state->diag_.preeditBs++;
                     if (state->diag_.preeditEdits.size() <
                         AccuracyLogger::MaxPreeditEdits) {
                         state->diag_.preeditEdits.push_back(
-                            {beforeInput, state->context_.userInput()});
+                            {beforeInput, state->context().userInput()});
                     }
                 }
             }
-            if (state->context_.empty()) {
+            if (state->context().empty()) {
                 state->diag_.resetComposition();
             }
             event.filterAndAccept();
         } else if (event.key().check(FcitxKey_Delete, KeyState::Ctrl) ||
                    event.key().check(FcitxKey_KP_Delete, KeyState::Ctrl)) {
-            const std::string beforeInput = state->context_.userInput();
+            const std::string beforeInput = state->context().userInput();
             if (accuracyLogger_.enabled() &&
                 !isDiagnosticSensitive(inputContext) &&
-                state->context_.cursor() < state->context_.size()) {
+                state->context().cursor() < state->context().size()) {
                 state->diag_.inFlightAct = "bs";
                 recordDiagnosticSnapshot(inputContext, "before_bs");
             }
-            auto cursor = state->context_.pinyinAfterCursor();
+            auto cursor = state->context().pinyinAfterCursor();
             if (cursor >= 0 &&
-                static_cast<size_t>(cursor) <= state->context_.size()) {
-                state->context_.erase(state->context_.cursor(), cursor);
+                static_cast<size_t>(cursor) <= state->context().size()) {
+                state->context().erase(state->context().cursor(), cursor);
             }
             if (accuracyLogger_.enabled() &&
                 !isDiagnosticSensitive(inputContext) &&
-                state->context_.userInput() != beforeInput) {
+                state->context().userInput() != beforeInput) {
                 state->diag_.preeditBs++;
                 if (state->diag_.preeditEdits.size() <
                     AccuracyLogger::MaxPreeditEdits) {
                     state->diag_.preeditEdits.push_back(
-                        {beforeInput, state->context_.userInput()});
+                        {beforeInput, state->context().userInput()});
                 }
             }
-            if (state->context_.empty()) {
+            if (state->context().empty()) {
                 state->diag_.resetComposition();
             }
             event.filterAndAccept();
         } else if (event.key().check(FcitxKey_Home) ||
                    event.key().check(FcitxKey_KP_Home)) {
-            state->context_.setCursor(state->context_.selectedLength());
+            state->context().setCursor(state->context().selectedLength());
             state->diag_.cursorMoves++;
             event.filterAndAccept();
         } else if (event.key().check(FcitxKey_End) ||
                    event.key().check(FcitxKey_KP_End)) {
-            state->context_.setCursor(state->context_.size());
+            state->context().setCursor(state->context().size());
             state->diag_.cursorMoves++;
             event.filterAndAccept();
         } else if (event.key().check(FcitxKey_Left) ||
                    event.key().check(FcitxKey_KP_Left)) {
-            const size_t beforeSelected = state->context_.selectedLength();
+            const size_t beforeSelected = state->context().selectedLength();
             if (accuracyLogger_.enabled() &&
                 !isDiagnosticSensitive(inputContext) &&
-                state->context_.cursor() == beforeSelected &&
+                state->context().cursor() == beforeSelected &&
                 beforeSelected > 0) {
                 state->diag_.inFlightAct = "unselect";
                 recordDiagnosticSnapshot(inputContext, "before_unselect");
             }
-            if (state->context_.cursor() == state->context_.selectedLength()) {
-                state->context_.cancel();
+            if (state->context().cursor() ==
+                state->context().selectedLength()) {
+                state->context().cancel();
             }
-            if (state->context_.selectedLength() < beforeSelected) {
+            if (state->context().selectedLength() < beforeSelected) {
                 state->diag_.preeditUnselect++;
                 if (!state->diag_.segments.empty()) {
                     state->diag_.segments.pop_back();
                 }
             }
-            auto cursor = state->context_.cursor();
+            auto cursor = state->context().cursor();
             if (cursor > 0) {
-                state->context_.setCursor(cursor - 1);
+                state->context().setCursor(cursor - 1);
             }
             state->diag_.cursorMoves++;
             event.filterAndAccept();
         } else if (event.key().check(FcitxKey_Right) ||
                    event.key().check(FcitxKey_KP_Right)) {
-            auto cursor = state->context_.cursor();
-            if (cursor < state->context_.size()) {
-                state->context_.setCursor(cursor + 1);
+            auto cursor = state->context().cursor();
+            if (cursor < state->context().size()) {
+                state->context().setCursor(cursor + 1);
             }
             state->diag_.cursorMoves++;
             event.filterAndAccept();
         } else if (event.key().check(FcitxKey_Left, KeyState::Ctrl) ||
                    event.key().check(FcitxKey_KP_Left, KeyState::Ctrl)) {
-            const size_t beforeSelected = state->context_.selectedLength();
+            const size_t beforeSelected = state->context().selectedLength();
             if (accuracyLogger_.enabled() &&
                 !isDiagnosticSensitive(inputContext) &&
-                state->context_.cursor() == beforeSelected &&
+                state->context().cursor() == beforeSelected &&
                 beforeSelected > 0) {
                 state->diag_.inFlightAct = "unselect";
                 recordDiagnosticSnapshot(inputContext, "before_unselect");
             }
-            if (state->context_.cursor() == state->context_.selectedLength()) {
-                state->context_.cancel();
+            if (state->context().cursor() ==
+                state->context().selectedLength()) {
+                state->context().cancel();
             }
-            if (state->context_.selectedLength() < beforeSelected) {
+            if (state->context().selectedLength() < beforeSelected) {
                 state->diag_.preeditUnselect++;
                 if (!state->diag_.segments.empty()) {
                     state->diag_.segments.pop_back();
                 }
             }
-            auto cursor = state->context_.pinyinBeforeCursor();
+            auto cursor = state->context().pinyinBeforeCursor();
             if (cursor >= 0) {
-                state->context_.setCursor(cursor);
+                state->context().setCursor(cursor);
             }
             state->diag_.cursorMoves++;
             event.filterAndAccept();
         } else if (event.key().check(FcitxKey_Right, KeyState::Ctrl) ||
                    event.key().check(FcitxKey_KP_Right, KeyState::Ctrl)) {
-            auto cursor = state->context_.pinyinAfterCursor();
+            auto cursor = state->context().pinyinAfterCursor();
             if (cursor >= 0 &&
-                static_cast<size_t>(cursor) <= state->context_.size()) {
-                state->context_.setCursor(cursor);
+                static_cast<size_t>(cursor) <= state->context().size()) {
+                state->context().setCursor(cursor);
             }
             state->diag_.cursorMoves++;
             event.filterAndAccept();
@@ -3820,7 +3975,7 @@ void PinyinEngine::keyEvent(const InputMethodEntry &entry, KeyEvent &event) {
                 state->diag_.inFlightAct = "abort";
             }
             emitDiagnosticAbort(inputContext);
-            state->context_.clear();
+            state->context().clear();
             state->diag_.resetComposition();
             event.filterAndAccept();
         } else if (event.key().checkKeyList(*config_.commitRawInput)) {
@@ -3829,12 +3984,12 @@ void PinyinEngine::keyEvent(const InputMethodEntry &entry, KeyEvent &event) {
                 state->diag_.inFlightAct = "commit_raw";
                 DiagnosticCommitEvent ev;
                 ev.app = inputContext->program();
-                ev.shuangpin = state->context_.useShuangpin();
+                ev.shuangpin = state->context().useShuangpin();
                 ev.trigger = "raw_enter";
-                ev.raw = state->context_.userInput();
+                ev.raw = state->context().userInput();
                 ev.seg = !state->diag_.initialSeg.empty()
                              ? state->diag_.initialSeg
-                             : state->context_.preedit(
+                             : state->context().preedit(
                                    libime::PinyinPreeditMode::RawText);
                 ev.text = text;
                 ev.len = AccuracyLogger::utf8Length(text);
@@ -3851,8 +4006,8 @@ void PinyinEngine::keyEvent(const InputMethodEntry &entry, KeyEvent &event) {
             }
             rewardEnglishPreference(inputContext);
             inputContext->commitString(text);
-            state->context_.clear();
-            state->context_.clearContextWords();
+            state->context().clear();
+            state->context().clearContextWords();
             state->diag_.resetComposition();
             event.filterAndAccept();
         } else if (auto maybeIdx =
@@ -3863,8 +4018,28 @@ void PinyinEngine::keyEvent(const InputMethodEntry &entry, KeyEvent &event) {
                     break;
                 }
                 auto idx = maybeIdx.value();
-                const auto &candidate =
-                    candidateList->candidate(candidateList->cursorIndex());
+                const int cursorIndex = candidateList->cursorIndex();
+                const CandidateWord *targetCandidate =
+                    &candidateList->candidate(cursorIndex);
+                if (isUnfilledCloudOrPlaceholder(*targetCandidate)) {
+                    if (cursorIndex != 0) {
+                        event.filterAndAccept();
+                        break;
+                    }
+                    targetCandidate = nullptr;
+                    for (int i = 0; i < candidateList->size(); ++i) {
+                        const auto &cand = candidateList->candidate(i);
+                        if (!isUnfilledCloudOrPlaceholder(cand)) {
+                            targetCandidate = &cand;
+                            break;
+                        }
+                    }
+                    if (!targetCandidate) {
+                        event.filterAndAccept();
+                        break;
+                    }
+                }
+                const auto &candidate = *targetCandidate;
                 auto str = candidate.text().toStringForCommit();
                 // Validate string and length.
                 auto len = utf8::lengthValidated(str);
@@ -3881,12 +4056,12 @@ void PinyinEngine::keyEvent(const InputMethodEntry &entry, KeyEvent &event) {
                 const std::string_view chr =
                     std::next(utf8::MakeUTF8CharRange(str).begin(), idx).view();
                 auto segmentLength =
-                    state->context_.size() - state->context_.selectedLength();
+                    state->context().size() - state->context().selectedLength();
                 const auto *pyCandidate =
                     dynamic_cast<const PinyinCandidateWord *>(&candidate);
                 if (pyCandidate) {
                     const auto &contextCandidates =
-                        state->context_.candidatesToCursor();
+                        state->context().candidatesToCursor();
                     if (static_cast<size_t>(pyCandidate->candidateIndex()) <
                         contextCandidates.size()) {
                         const auto &sentence =
@@ -3901,7 +4076,7 @@ void PinyinEngine::keyEvent(const InputMethodEntry &entry, KeyEvent &event) {
                 if (accuracyLogger_.enabled() &&
                     !isDiagnosticSensitive(inputContext)) {
                     if (state->diag_.initialSeg.empty()) {
-                        state->diag_.initialSeg = state->context_.preedit(
+                        state->diag_.initialSeg = state->context().preedit(
                             libime::PinyinPreeditMode::RawText);
                     }
                     auto seg = buildDiagnosticSegment(inputContext, candidate);
@@ -3910,7 +4085,7 @@ void PinyinEngine::keyEvent(const InputMethodEntry &entry, KeyEvent &event) {
                     state->diag_.pendingTrigger = "single_char";
                     state->diag_.inFlightAct = "select";
                 }
-                state->context_.selectCustom(segmentLength, chr);
+                state->context().selectCustom(segmentLength, chr);
                 event.filterAndAccept();
             } while (false);
         }
@@ -3947,7 +4122,7 @@ void PinyinEngine::keyEvent(const InputMethodEntry &entry, KeyEvent &event) {
             handledEmptyBs = true;
         }
     }
-    if (wasEmpty && state->context_.empty() && !handledEmptyBs) {
+    if (wasEmpty && state->context().empty() && !handledEmptyBs) {
         closeDiagnosticPostBs(inputContext, "other_key", true);
     }
     if (handlePunc(event, keyChr)) {
@@ -3965,8 +4140,16 @@ void PinyinEngine::setSubConfig(const std::string &path,
     if (path == "dictmanager") {
         loadExtraDict();
     } else if (path == "clearuserdict") {
+        instance_->inputContextManager().foreach([this](InputContext *ic) {
+            discardPendingLearn(ic->propertyFor(&factory_), false);
+            return true;
+        });
         ime_->dict()->clear(libime::PinyinDictionary::UserDict);
     } else if (path == "clearalldict") {
+        instance_->inputContextManager().foreach([this](InputContext *ic) {
+            discardPendingLearn(ic->propertyFor(&factory_), false);
+            return true;
+        });
         ime_->dict()->clear(libime::PinyinDictionary::UserDict);
         ime_->model()->history().clear();
     } else if (path == "customphrase") {
@@ -3983,6 +4166,7 @@ void PinyinEngine::reset(const InputMethodEntry & /*entry*/,
 
 void PinyinEngine::doReset(InputContext *inputContext) const {
     auto *state = inputContext->propertyFor(&factory_);
+    flushPendingLearn(state);
     resetStroke(inputContext);
     resetForgetCandidate(inputContext);
     state->mode_ = PinyinMode::Normal;
@@ -3995,8 +4179,8 @@ void PinyinEngine::doReset(InputContext *inputContext) const {
     state->englishExpansionSourceIndex_ = -1;
     state->englishPhraseAccepted_.clear();
     state->englishPhraseCurrent_.clear();
-    state->context_.clear();
-    state->context_.clearContextWords();
+    state->context().clear();
+    state->context().clearContextWords();
     state->predictWords_.reset();
     state->diag_.resetComposition();
     inputContext->inputPanel().reset();
@@ -4010,6 +4194,10 @@ void PinyinEngine::doReset(InputContext *inputContext) const {
 }
 
 void PinyinEngine::save() {
+    instance_->inputContextManager().foreach([this](InputContext *ic) {
+        flushPendingLearn(ic->propertyFor(&factory_));
+        return true;
+    });
     safeSaveAsIni(config_, "conf/pinyin.conf");
     const auto &standardPath = StandardPaths::global();
     deferredEnglishPreferenceSave_.reset();
@@ -4076,7 +4264,7 @@ void PinyinEngine::invokeActionImpl(const InputMethodEntry &entry,
                                     InvokeActionEvent &event) {
     auto *inputContext = event.inputContext();
     auto *state = inputContext->propertyFor(&factory_);
-    auto &context = state->context_;
+    auto &context = state->context();
     auto &inputPanel = inputContext->inputPanel();
     if (event.cursor() < 0 ||
         event.action() != InvokeActionEvent::Action::LeftClick ||
@@ -4123,7 +4311,7 @@ void PinyinEngine::invokeActionImpl(const InputMethodEntry &entry,
                 if (utf8::length(preeditText.begin(),
                                  preeditText.begin() + preeditCursor) <
                     cursor) {
-                    state->context_.setCursor(context.cursor() + 1);
+                    state->context().setCursor(context.cursor() + 1);
                 } else {
                     break;
                 }
@@ -4131,7 +4319,7 @@ void PinyinEngine::invokeActionImpl(const InputMethodEntry &entry,
             auto [preeditText, preeditCursor] = context.preeditWithCursor();
             if (utf8::length(preeditText.begin(),
                              preeditText.begin() + preeditCursor) > cursor) {
-                state->context_.setCursor(context.cursor() - 1);
+                state->context().setCursor(context.cursor() - 1);
             }
         }
         break;
@@ -4157,13 +4345,18 @@ void PinyinEngine::cloudPinyinSelected(InputContext *inputContext,
                                        const std::string &selected,
                                        const std::string &word) {
     auto *state = inputContext->propertyFor(&factory_);
-    auto words = state->context_.selectedWordsWithPinyin();
+    flushPendingLearn(state);
+    const bool sensitive = inputContext->capabilityFlags().testAny(
+        CapabilityFlag::PasswordOrSensitive);
+    const auto prevContextWords = state->context().contextWordsWithPinyin();
+    auto words = state->context().selectedWordsWithPinyin();
     // This ensure us to convert pinyin to the right one.
-    auto preedit = state->context_.preedit(libime::PinyinPreeditMode::RawText);
-    const std::string diagRaw = state->context_.userInput();
+    auto preedit = state->context().preedit(libime::PinyinPreeditMode::RawText);
+    const std::string diagRaw = state->context().userInput();
     const std::string diagSeg =
         !state->diag_.initialSeg.empty() ? state->diag_.initialSeg : preedit;
     bool learned = false;
+    std::optional<PendingCloudLearn> pendingCloudLearn;
     // preedit is "selected sentence" + Pinyin.
     do {
         // Validate selected is still the same.
@@ -4179,7 +4372,7 @@ void PinyinEngine::cloudPinyinSelected(InputContext *inputContext,
         if (pinyins.empty() || pinyins.size() != utf8::length(word)) {
             break;
         }
-        const auto &candidates = state->context_.candidates();
+        const auto &candidates = state->context().candidates();
         auto pinyinsIter = pinyins.begin();
         auto pinyinsEnd = pinyins.end();
         if (!candidates.empty()) {
@@ -4213,12 +4406,14 @@ void PinyinEngine::cloudPinyinSelected(InputContext *inputContext,
         }
         // if pinyin is not valid, it may throw
         try {
+            std::string learnPinyin;
+            std::string learnWord;
             if (utf8::length(wordView) == 1 &&
                 std::ranges::all_of(
                     words, [](const libime::HistoryBigram::WordWithCode &w) {
                         return utf8::length(w.first) == 1;
                     })) {
-                words = state->context_.selectedWordsWithPinyin();
+                words = state->context().selectedWordsWithPinyin();
                 auto joined =
                     stringutils::join(pinyins.begin(), pinyins.end(), "'");
                 auto encodedPinyin =
@@ -4227,10 +4422,10 @@ void PinyinEngine::cloudPinyinSelected(InputContext *inputContext,
                 words.push_back(libime::HistoryBigram::WordWithCode{
                     std::string(word),
                     std::string(encodedPinyin.data(), encodedPinyin.size())});
-                ime_->dict()->addWord(libime::PinyinDictionary::UserDict,
-                                      joined, word);
+                learnPinyin = std::move(joined);
+                learnWord = word;
             } else {
-                if (state->context_.useShuangpin()) {
+                if (state->context().useShuangpin()) {
                     bool end = false;
                     for (auto &sppinyin :
                          MakeIterRange(pinyinsIter, pinyinsEnd)) {
@@ -4256,14 +4451,20 @@ void PinyinEngine::cloudPinyinSelected(InputContext *inputContext,
                 auto encodedPinyin =
                     libime::PinyinEncoder::encodeFullPinyinWithFlags(
                         joined, libime::PinyinFuzzyFlag::VE_UE);
-                ime_->dict()->addWord(libime::PinyinDictionary::UserDict,
-                                      joined, wordView);
+                learnPinyin = std::move(joined);
+                learnWord = std::string(wordView);
                 words.push_back(libime::HistoryBigram::WordWithCode{
                     std::string(wordView),
                     std::string(encodedPinyin.data(), encodedPinyin.size())});
             }
-            ime_->model()->history().addWithCode(words);
-            learned = true;
+            if (!sensitive) {
+                pendingCloudLearn = PendingCloudLearn{
+                    .dictPinyin = std::move(learnPinyin),
+                    .dictWord = std::move(learnWord),
+                    .historyWords = words,
+                };
+                learned = true;
+            }
         } catch (const std::exception &e) {
             PINYIN_DEBUG() << "Failed to save cloudpinyin: " << e.what();
         }
@@ -4271,7 +4472,7 @@ void PinyinEngine::cloudPinyinSelected(InputContext *inputContext,
     if (accuracyLogger_.enabled()) {
         DiagnosticCommitEvent ev;
         ev.app = inputContext->program();
-        ev.shuangpin = state->context_.useShuangpin();
+        ev.shuangpin = state->context().useShuangpin();
         ev.trigger = "cloud";
         ev.raw = diagRaw;
         ev.seg = diagSeg;
@@ -4301,12 +4502,17 @@ void PinyinEngine::cloudPinyinSelected(InputContext *inputContext,
         }
         emitDiagnosticCommit(inputContext, std::move(ev));
     }
-    state->context_.clear();
+    state->context().clear();
     state->diag_.resetComposition();
     inputContext->commitString(selected + word);
     inputContext->inputPanel().reset();
     if (*config_.keepCurrentContext) {
-        state->context_.appendContextWordsWithPinyin(words);
+        state->context().appendContextWordsWithPinyin(words);
+    }
+    if (pendingCloudLearn) {
+        state->pendingCloudLearn_ = std::move(pendingCloudLearn);
+        state->pendingLearnTimestampMs_ = monotonicNowMs();
+        state->pendingLearnPrevContextWords_ = prevContextWords;
     }
     if (*config_.predictionEnabled) {
         state->predictWords_ = std::move(words);
@@ -4323,7 +4529,7 @@ bool PinyinEngine::isDiagnosticSensitive(InputContext *inputContext) const {
 
 bool PinyinEngine::isDiagnosticCompositionActive(
     const PinyinState *state) const {
-    return !state->context_.empty() || state->mode_ != PinyinMode::Normal ||
+    return !state->context().empty() || state->mode_ != PinyinMode::Normal ||
            state->chineseEnglishMode_ || state->englishExpansionMode_;
 }
 
@@ -4333,10 +4539,10 @@ std::string PinyinEngine::currentDiagnosticPy(const PinyinState *state) const {
     }
     if (state->mode_ == PinyinMode::StrokeFilter &&
         !state->strokeBuffer_.empty()) {
-        return stringutils::concat(state->context_.userInput(), "`",
+        return stringutils::concat(state->context().userInput(), "`",
                                    state->strokeBuffer_.userInput());
     }
-    return state->context_.userInput();
+    return state->context().userInput();
 }
 
 int PinyinEngine::currentDiagnosticPage(InputContext *inputContext) const {
@@ -4364,7 +4570,7 @@ PinyinEngine::snapshotDiagnosticTopK(InputContext *inputContext) const {
         return result;
     }
     auto *state = inputContext->propertyFor(&factory_);
-    const auto &pinyinCandidates = state->context_.candidatesToCursor();
+    const auto &pinyinCandidates = state->context().candidatesToCursor();
 
     auto appendCandidate = [&](const CandidateWord &candidate) {
         const auto classified = classifyCandidate(candidate);
@@ -4412,7 +4618,7 @@ PinyinEngine::snapshotDiagnosticCurrentPage(InputContext *inputContext) const {
         return result;
     }
     auto *state = inputContext->propertyFor(&factory_);
-    const auto &pinyinCandidates = state->context_.candidatesToCursor();
+    const auto &pinyinCandidates = state->context().candidatesToCursor();
 
     const int maxItems =
         std::min<int>(std::max(1, *config_.pageSize),
@@ -4503,8 +4709,8 @@ void PinyinEngine::finalizeInFlightDiagnosticKey(
         keyEv.py = py;
         d.lastRecordedPy = py;
     }
-    if (state->mode_ == PinyinMode::Normal && !state->context_.empty()) {
-        const size_t cur = state->context_.cursor();
+    if (state->mode_ == PinyinMode::Normal && !state->context().empty()) {
+        const size_t cur = state->context().cursor();
         if (cur != py.size()) {
             keyEv.cur = cur;
         }
@@ -4527,7 +4733,7 @@ PinyinEngine::buildDiagnosticSegment(InputContext *inputContext,
                                      const CandidateWord &candidate) const {
     DiagnosticSegmentRecord record;
     auto *state = inputContext->propertyFor(&factory_);
-    const auto &context = state->context_;
+    const auto &context = state->context();
     const auto classified = classifyCandidate(candidate);
     record.text = candidate.text().toStringForCommit();
     record.type = classified.type;
@@ -4595,9 +4801,9 @@ void PinyinEngine::recordDiagnosticCandidateSelect(
     if (state->diag_.inFlightAct.empty()) {
         state->diag_.inFlightAct = "select";
     }
-    if (state->diag_.initialSeg.empty() && !state->context_.empty()) {
+    if (state->diag_.initialSeg.empty() && !state->context().empty()) {
         state->diag_.initialSeg =
-            state->context_.preedit(libime::PinyinPreeditMode::RawText);
+            state->context().preedit(libime::PinyinPreeditMode::RawText);
     }
     state->diag_.segments.push_back(
         buildDiagnosticSegment(inputContext, candidate));
@@ -4620,12 +4826,12 @@ void PinyinEngine::recordDiagnosticStrokeCommit(InputContext *inputContext,
     auto seg = buildDiagnosticSegment(inputContext, candidate);
     DiagnosticCommitEvent ev;
     ev.app = inputContext->program();
-    ev.shuangpin = state->context_.useShuangpin();
+    ev.shuangpin = state->context().useShuangpin();
     ev.trigger = "stroke";
-    ev.raw = state->context_.userInput();
+    ev.raw = state->context().userInput();
     ev.seg = !state->diag_.initialSeg.empty()
                  ? state->diag_.initialSeg
-                 : state->context_.preedit(libime::PinyinPreeditMode::RawText);
+                 : state->context().preedit(libime::PinyinPreeditMode::RawText);
     ev.text = word;
     ev.len = AccuracyLogger::utf8Length(word);
     ev.rank = seg.rank;
@@ -4661,7 +4867,7 @@ void PinyinEngine::recordDiagnosticPredictCommit(InputContext *inputContext,
     auto seg = buildDiagnosticSegment(inputContext, candidate);
     DiagnosticCommitEvent ev;
     ev.app = inputContext->program();
-    ev.shuangpin = state->context_.useShuangpin();
+    ev.shuangpin = state->context().useShuangpin();
     ev.trigger = state->diag_.pendingTrigger.empty()
                      ? "click"
                      : state->diag_.pendingTrigger;
@@ -4684,6 +4890,7 @@ void PinyinEngine::emitDiagnosticConfig() {
         return;
     }
     DiagnosticConfigEvent ev;
+    ev.buildCommit = FCITX5_CHINESE_ADDONS_BUILD_COMMIT;
     ev.shuangpin = shuangpinProfileName(*config_.shuangpinProfile);
     ev.pageSize = *config_.pageSize;
     ev.partialFinal = *config_.fuzzyConfig->partialFinal;
@@ -4694,6 +4901,8 @@ void PinyinEngine::emitDiagnosticConfig() {
     ev.fuzzyEnMinLen = *config_.fuzzyEnglishMinLength;
     ev.adaptiveEn = *config_.adaptiveEnglishEnabled;
     ev.adaptiveEnThreshold = *config_.adaptiveEnglishThreshold;
+    ev.symbolsEnabled = *config_.symbolsEnabled;
+    ev.shuangpinTypoCorrection = false;
     ev.cloudEn = *config_.cloudPinyinEnabled;
     ev.cloudIdx = *config_.cloudPinyinIndex;
     ev.nbest = *config_.nbest;
@@ -4782,7 +4991,7 @@ void PinyinEngine::emitDiagnosticAbort(InputContext *inputContext,
         state->diag_.clearAll();
         return;
     }
-    const std::string raw = rawOverride.empty() ? state->context_.userInput()
+    const std::string raw = rawOverride.empty() ? state->context().userInput()
                                                 : std::string(rawOverride);
     if (raw.empty()) {
         return;
@@ -4790,13 +4999,13 @@ void PinyinEngine::emitDiagnosticAbort(InputContext *inputContext,
     finalizeInFlightDiagnosticKey(inputContext);
     DiagnosticAbortEvent ev;
     ev.app = inputContext->program();
-    ev.shuangpin = state->context_.useShuangpin();
+    ev.shuangpin = state->context().useShuangpin();
     ev.raw = raw;
     ev.seg = !segOverride.empty()
                  ? std::string(segOverride)
                  : (!state->diag_.initialSeg.empty()
                         ? state->diag_.initialSeg
-                        : state->context_.preedit(
+                        : state->context().preedit(
                               libime::PinyinPreeditMode::RawText));
     ev.pageTurns = state->diag_.pageTurns;
     ev.preeditBs = state->diag_.preeditBs;

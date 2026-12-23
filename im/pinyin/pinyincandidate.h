@@ -34,6 +34,8 @@ namespace fcitx {
 class PinyinEngine;
 class PinyinState;
 
+bool isUnfilledCloudOrPlaceholder(const CandidateWord &candidate);
+
 class PinyinPredictCandidateWord : public CandidateWord {
 public:
     PinyinPredictCandidateWord(PinyinEngine *engine, std::string word);

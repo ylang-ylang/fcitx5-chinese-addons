@@ -74,6 +74,7 @@ struct DiagnosticRecentCommit {
 };
 
 struct DiagnosticConfigEvent {
+    std::string buildCommit;
     std::string shuangpin;
     int pageSize = 7;
     bool partialFinal = true;
@@ -84,6 +85,8 @@ struct DiagnosticConfigEvent {
     int fuzzyEnMinLen = 4;
     bool adaptiveEn = false;
     int adaptiveEnThreshold = 3;
+    bool symbolsEnabled = true;
+    bool shuangpinTypoCorrection = true;
     bool cloudEn = false;
     int cloudIdx = 2;
     int nbest = 2;

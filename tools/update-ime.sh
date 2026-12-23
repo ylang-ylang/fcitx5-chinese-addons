@@ -966,6 +966,7 @@ build() {
     -DCMAKE_BUILD_TYPE=RelWithDebInfo \\
     -DCMAKE_INSTALL_PREFIX=/usr \\
     -DCMAKE_INSTALL_LIBDIR=/usr/lib \\
+    -DFCITX5_CHINESE_ADDONS_BUILD_COMMIT="${short_sha}" \\
     -DENABLE_GUI=${ARCH_ENABLE_GUI} \\
     -DENABLE_BROWSER=${ARCH_ENABLE_BROWSER} \\
     -DENABLE_TEST=${cmake_test_flag}
@@ -1145,11 +1146,15 @@ install_cmake() {
         pkg_config_args=(-DPKG_CONFIG_EXECUTABLE=/usr/bin/pkg-config)
     fi
 
+    local short_sha
+    short_sha="$(git -C "$src_dir" rev-parse --short HEAD 2>/dev/null || printf 'unknown')"
+
     info "Configuring CMake (prefix=$CMAKE_PREFIX, libdir=$CMAKE_LIBDIR, GUI=$enable_gui, Browser=$enable_browser, Tests=$cmake_test_flag)..."
     if ! cmake -B "$build_dir" -S "$build_src_dir" ${gen_args[@]+"${gen_args[@]}"} ${pkg_config_args[@]+"${pkg_config_args[@]}"} \
         -DCMAKE_BUILD_TYPE=RelWithDebInfo \
         -DCMAKE_INSTALL_PREFIX="$CMAKE_PREFIX" \
         -DCMAKE_INSTALL_LIBDIR="$CMAKE_LIBDIR" \
+        -DFCITX5_CHINESE_ADDONS_BUILD_COMMIT="${short_sha}" \
         -DENABLE_GUI="$enable_gui" \
         -DENABLE_BROWSER="$enable_browser" \
         -DENABLE_TEST="$cmake_test_flag"; then
