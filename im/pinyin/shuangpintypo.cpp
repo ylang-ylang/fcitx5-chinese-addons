@@ -8,6 +8,7 @@
 #include "shuangpintypo.h"
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <fcitx-utils/utf8.h>
 #include <libime/pinyin/pinyincontext.h>
 #include <libime/pinyin/pinyindecoder.h>
@@ -19,66 +20,54 @@ namespace fcitx {
 
 namespace {
 
-constexpr std::array<std::string_view, 26> kQwertyNeighbors = {
-    "qwsz",   // a
-    "ghvn",   // b
-    "dfxv",   // c
-    "ersfxc", // d
-    "wrsd",   // e
-    "rtdgcv", // f
-    "tyfhvb", // g
-    "yugjbn", // h
-    "uojk",   // i
-    "uihknm", // j
-    "iojlm",  // k
-    "opk",    // l
-    "jkn",    // m
-    "hjbm",   // n
-    "ipkl",   // o
-    "ol",     // p
-    "wa",     // q
-    "etdf",   // r
-    "weadzx", // s
-    "ryfg",   // t
-    "yihj",   // u
-    "fgcb",   // v
-    "qeas",   // w
-    "sdzc",   // x
-    "tugh",   // y
-    "asx",    // z
+// Standard ANSI US-QWERTY physical key coordinates (row, column + stagger).
+// Pure keyboard geometry — no user-specific or word-specific overrides.
+struct QwertyKeyPos {
+    int row = 0;
+    float x = 0.0F;
 };
 
-// Personal high-frequency adjacent-key confusion pairs observed from real
-// Xiaohe usage logs: m<->n, d<->s, d<->e, a<->z, c<->v, o<->p, r<->t, u<->y,
-// j<->n.
-constexpr std::array<std::string_view, 26> kPersonalNeighbors = {
-    "z",  // a
-    "",   // b
-    "v",  // c
-    "se", // d
-    "d",  // e
-    "",   // f
-    "",   // g
-    "",   // h
-    "",   // i
-    "n",  // j
-    "",   // k
-    "",   // l
-    "n",  // m
-    "mj", // n
-    "p",  // o
-    "o",  // p
-    "",   // q
-    "t",  // r
-    "d",  // s
-    "r",  // t
-    "y",  // u
-    "c",  // v
-    "",   // w
-    "",   // x
-    "u",  // y
-    "a",  // z
-};
+constexpr std::array<QwertyKeyPos, 26> buildQwertyPositions() {
+    std::array<QwertyKeyPos, 26> positions{};
+    constexpr std::array<std::string_view, 3> rows = {
+        "qwertyuiop",
+        "asdfghjkl",
+        "zxcvbnm",
+    };
+    constexpr std::array<float, 3> rowOffsets = {0.0F, 0.25F, 0.75F};
+    for (int r = 0; r < 3; ++r) {
+        for (size_t c = 0; c < rows[static_cast<size_t>(r)].size(); ++c) {
+            const char ch = rows[static_cast<size_t>(r)][c];
+            positions[static_cast<size_t>(ch - 'a')] = QwertyKeyPos{
+                .row = r,
+                .x = static_cast<float>(c) + rowOffsets[static_cast<size_t>(r)],
+            };
+        }
+    }
+    return positions;
+}
+
+constexpr auto kQwertyPositions = buildQwertyPositions();
+
+// Maximum squared Euclidean distance for 6-connected physical QWERTY neighbors
+// (same-row = 1.00, top-home vertical = 1.0625, home-bottom = 1.25,
+// top-home diagonal = 1.5625).
+constexpr float kQwertyNeighborMaxDistSq = 1.6F;
+// Tighter squared distance for immediate same-row (1.00) and direct-vertical
+// (1.0625) neighbors.
+constexpr float kQwertyNearestMaxDistSq = 1.10F;
+constexpr float kQwertyCloseRowMaxDistSq = 1.30F;
+
+float qwertyDistanceSq(char lhs, char rhs) {
+    if (lhs < 'a' || lhs > 'z' || rhs < 'a' || rhs > 'z' || lhs == rhs) {
+        return 100.0F;
+    }
+    const auto &p1 = kQwertyPositions[static_cast<size_t>(lhs - 'a')];
+    const auto &p2 = kQwertyPositions[static_cast<size_t>(rhs - 'a')];
+    const float dr = static_cast<float>(p1.row - p2.row);
+    const float dx = p1.x - p2.x;
+    return dr * dr + dx * dx;
+}
 
 bool isLowerAsciiAlpha(std::string_view input) {
     return !input.empty() && std::ranges::all_of(input, [](char c) {
@@ -105,16 +94,16 @@ std::string extractEncodedPinyin(const libime::SentenceResult &result) {
     return encodedPinyin;
 }
 
-float editBonus(ShuangpinTypoEditKind kind, const ShuangpinTypoParams &params) {
-    switch (kind) {
+float editScoreAdjustment(const ShuangpinTypoVariant &variant,
+                          const ShuangpinTypoParams &params) {
+    switch (variant.kind) {
     case ShuangpinTypoEditKind::Transposition:
         return params.transpositionBonus;
     case ShuangpinTypoEditKind::OddNeighborDelete:
         return params.oddDeleteBonus;
-    case ShuangpinTypoEditKind::PersonalNeighborSub:
-        return params.personalKeyBonus;
     case ShuangpinTypoEditKind::QwertyNeighborSub:
-        return 0.0F;
+        return -params.qwertyDistancePenalty *
+               std::max(0.0F, variant.keyDistance - 1.0F);
     }
     return 0.0F;
 }
@@ -136,20 +125,18 @@ bool isCompleteShuangpinCode(std::string_view input,
     return true;
 }
 
-bool isQwertyAdjacent(char lhs, char rhs) {
-    if (lhs < 'a' || lhs > 'z' || rhs < 'a' || rhs > 'z' || lhs == rhs) {
-        return false;
+float qwertyKeyDistance(char lhs, char rhs) {
+    if (lhs < 'a' || lhs > 'z' || rhs < 'a' || rhs > 'z') {
+        return 10.0F;
     }
-    return kQwertyNeighbors[static_cast<size_t>(lhs - 'a')].find(rhs) !=
-           std::string_view::npos;
+    if (lhs == rhs) {
+        return 0.0F;
+    }
+    return std::sqrt(qwertyDistanceSq(lhs, rhs));
 }
 
-bool isPersonalTypoPair(char lhs, char rhs) {
-    if (lhs < 'a' || lhs > 'z' || rhs < 'a' || rhs > 'z' || lhs == rhs) {
-        return false;
-    }
-    return kPersonalNeighbors[static_cast<size_t>(lhs - 'a')].find(rhs) !=
-           std::string_view::npos;
+bool isQwertyAdjacent(char lhs, char rhs) {
+    return qwertyDistanceSq(lhs, rhs) <= kQwertyNeighborMaxDistSq;
 }
 
 std::vector<ShuangpinTypoVariant>
@@ -166,7 +153,7 @@ generateShuangpinTypoVariants(std::string_view input,
     seen.emplace(input);
 
     auto tryAdd = [&](std::string candidate, ShuangpinTypoEditKind kind,
-                      int priority) {
+                      int priority, float keyDistance) {
         if (seen.contains(candidate)) {
             return;
         }
@@ -178,6 +165,7 @@ generateShuangpinTypoVariants(std::string_view input,
             .code = std::move(candidate),
             .kind = kind,
             .priority = priority,
+            .keyDistance = keyDistance,
         });
     };
 
@@ -208,7 +196,8 @@ generateShuangpinTypoVariants(std::string_view input,
             candidate.append(input.substr(0, i));
             candidate.append(input.substr(i + 1));
             tryAdd(std::move(candidate),
-                   ShuangpinTypoEditKind::OddNeighborDelete, isDup ? 0 : 1);
+                   ShuangpinTypoEditKind::OddNeighborDelete, isDup ? 0 : 1,
+                   1.0F);
         }
     } else {
         // Even length >= 4:
@@ -220,30 +209,27 @@ generateShuangpinTypoVariants(std::string_view input,
             std::string candidate(input);
             std::swap(candidate[i], candidate[i + 1]);
             tryAdd(std::move(candidate), ShuangpinTypoEditKind::Transposition,
-                   0);
+                   0, 1.0F);
         }
 
-        // 2. Personal high-frequency adjacent-key substitutions.
+        // 2. Standard physical US-QWERTY adjacent-key substitutions, ordered
+        // by Euclidean key distance (same-row / direct-vertical first, then
+        // close-row, then far-diagonal).
         for (size_t i = 0; i < input.size(); ++i) {
-            const auto partners =
-                kPersonalNeighbors[static_cast<size_t>(input[i] - 'a')];
-            for (const char replacement : partners) {
+            for (char replacement = 'a'; replacement <= 'z'; ++replacement) {
+                const float distSq = qwertyDistanceSq(input[i], replacement);
+                if (distSq > kQwertyNeighborMaxDistSq) {
+                    continue;
+                }
+                const int priority =
+                    (distSq <= kQwertyNearestMaxDistSq)
+                        ? 1
+                        : (distSq <= kQwertyCloseRowMaxDistSq ? 2 : 3);
                 std::string candidate(input);
                 candidate[i] = replacement;
                 tryAdd(std::move(candidate),
-                       ShuangpinTypoEditKind::PersonalNeighborSub, 1);
-            }
-        }
-
-        // 3. Standard QWERTY adjacent-key substitutions.
-        for (size_t i = 0; i < input.size(); ++i) {
-            const auto partners =
-                kQwertyNeighbors[static_cast<size_t>(input[i] - 'a')];
-            for (const char replacement : partners) {
-                std::string candidate(input);
-                candidate[i] = replacement;
-                tryAdd(std::move(candidate),
-                       ShuangpinTypoEditKind::QwertyNeighborSub, 2);
+                       ShuangpinTypoEditKind::QwertyNeighborSub, priority,
+                       std::sqrt(distSq));
             }
         }
     }
@@ -287,14 +273,17 @@ std::vector<ShuangpinTypoCandidate> findShuangpinTypoCorrections(
             : params.maxVariants;
 
     auto variants = generateShuangpinTypoVariants(
-        input, *ime->shuangpinProfile(), variantLimit);
+        input, *ime->shuangpinProfile(), params.maxVariants);
     if (strongCompleteSingle) {
         // For high-frequency single-word complete shuangpin codes, only probe
-        // transpositions and personal high-frequency key pairs to keep latency
-        // well under 2ms while preserving Rank-2 rescue coverage.
+        // transpositions and immediate physical QWERTY neighbors (same-row or
+        // direct-vertical) to keep latency low while preserving Rank-2 rescue.
         std::erase_if(variants, [](const ShuangpinTypoVariant &v) {
             return v.priority >= 2;
         });
+    }
+    if (variants.size() > variantLimit) {
+        variants.resize(variantLimit);
     }
     if (variants.empty()) {
         return results;
@@ -344,7 +333,7 @@ std::vector<ShuangpinTypoCandidate> findShuangpinTypoCorrections(
         }
 
         const float rawScore = top.score();
-        const float effScore = rawScore + editBonus(variant.kind, params);
+        const float effScore = rawScore + editScoreAdjustment(variant, params);
         const size_t segCount = top.size();
 
         auto it = bestByWord.find(word);
@@ -372,8 +361,15 @@ std::vector<ShuangpinTypoCandidate> findShuangpinTypoCorrections(
     for (auto &[_, item] : bestByWord) {
         scored.push_back(std::move(item));
     }
-    std::ranges::sort(scored, [](const ShuangpinTypoCandidate &lhs,
-                                 const ShuangpinTypoCandidate &rhs) {
+    std::ranges::sort(scored, [&](const ShuangpinTypoCandidate &lhs,
+                                  const ShuangpinTypoCandidate &rhs) {
+        if (origCompleteShuangpin && origSegments == 1) {
+            const bool lhsSingle = lhs.segmentCount == 1;
+            const bool rhsSingle = rhs.segmentCount == 1;
+            if (lhsSingle != rhsSingle) {
+                return lhsSingle;
+            }
+        }
         if (lhs.effectiveScore != rhs.effectiveScore) {
             return lhs.effectiveScore > rhs.effectiveScore;
         }
@@ -410,10 +406,9 @@ std::vector<ShuangpinTypoCandidate> findShuangpinTypoCorrections(
             } else {
                 const bool allowedRank2Segs =
                     cand.segmentCount == 1 ||
-                    (cand.kind != ShuangpinTypoEditKind::QwertyNeighborSub &&
-                     cand.segmentCount <= 2 && cand.score > origScore);
-                canSuggestRank2 =
-                    allowedRank2Segs && margin >= params.suggestRank2Margin;
+                    (cand.segmentCount <= 2 && cand.score > origScore);
+                canSuggestRank2 = allowedRank2Segs && cand.score > origScore &&
+                                  margin >= params.suggestRank2Margin;
             }
         }
 

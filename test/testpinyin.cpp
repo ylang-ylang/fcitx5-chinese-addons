@@ -1576,7 +1576,7 @@ void testShuangpinTypoCorrection(Instance *instance) {
 
         type("ueui");
         FCITX_ASSERT(candidateAt(0) == "设施");
-        FCITX_ASSERT(candidateAt(1) == "也是");
+        FCITX_ASSERT(candidateAt(1) == "设计");
         ic->reset();
 
         // Normal common words remain Top-1.

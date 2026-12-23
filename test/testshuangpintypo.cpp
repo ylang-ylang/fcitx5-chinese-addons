@@ -41,9 +41,11 @@ void testVariantGeneration() {
     FCITX_ASSERT(isQwertyAdjacent('m', 'n'));
     FCITX_ASSERT(isQwertyAdjacent('d', 'e'));
     FCITX_ASSERT(!isQwertyAdjacent('a', 'p'));
-    FCITX_ASSERT(isPersonalTypoPair('m', 'n'));
-    FCITX_ASSERT(isPersonalTypoPair('r', 't'));
-    FCITX_ASSERT(!isPersonalTypoPair('q', 'w'));
+    FCITX_ASSERT(qwertyKeyDistance('m', 'n') == 1.0F);
+    FCITX_ASSERT(qwertyKeyDistance('n', 'm') == 1.0F);
+    FCITX_ASSERT(qwertyKeyDistance('e', 'd') < 1.05F);
+    FCITX_ASSERT(qwertyKeyDistance('a', 'z') < 1.15F);
+    FCITX_ASSERT(qwertyKeyDistance('a', 'p') > 2.0F);
 
     // Length and character bounds.
     FCITX_ASSERT(generateShuangpinTypoVariants("ab", xiaohe).empty());
@@ -74,7 +76,7 @@ void testVariantGeneration() {
     FCITX_ASSERT(
         hasVariant(generateShuangpinTypoVariants("vijjp", xiaohe), "vijp"));
 
-    // Personal and QWERTY adjacent substitutions.
+    // Standard QWERTY adjacent substitutions.
     FCITX_ASSERT(
         hasVariant(generateShuangpinTypoVariants("qtll", xiaohe), "qrll"));
     FCITX_ASSERT(
@@ -181,7 +183,10 @@ void testLibimeCorrections() {
     for (const auto &[raw, expected] :
          std::vector<std::pair<std::string_view, std::string_view>>{
              {"qtll", "全量"},
-             {"ueui", "也是"},
+             {"ueui", "设计"},
+             {"uaji", "手机"},
+             {"gfzd", "跟踪"},
+             {"iule", "出来"},
          }) {
         const auto res = runCase(raw);
         FCITX_ASSERT(!res.empty()) << "Expected Rank-2 suggestion for " << raw;
