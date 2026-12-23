@@ -301,6 +301,32 @@ fcitx5_pids() {
     fi
 }
 
+adopt_fcitx5_session_env() {
+    local quiet="${1:-}"
+    local pid entry key val
+    local adopted=()
+
+    pid="$(fcitx5_pids | head -n 1)"
+    [ -n "$pid" ] && [ -r "/proc/$pid/environ" ] || return 0
+
+    while IFS= read -r -d '' entry || [ -n "$entry" ]; do
+        key="${entry%%=*}"
+        val="${entry#*=}"
+        case "$key" in
+            WAYLAND_DISPLAY|DISPLAY|XDG_RUNTIME_DIR|DBUS_SESSION_BUS_ADDRESS|SWAYSOCK|XDG_SESSION_TYPE|XDG_CURRENT_DESKTOP)
+                if [ -z "${!key:-}" ] && [ -n "$val" ]; then
+                    export "$key=$val"
+                    adopted+=("$key=$val")
+                fi
+                ;;
+        esac
+    done < "/proc/$pid/environ"
+
+    if [ "$quiet" != "--quiet" ] && [ "${#adopted[@]}" -gt 0 ]; then
+        info "Adopted session environment from running fcitx5 (PID $pid): ${adopted[*]}"
+    fi
+}
+
 fcitx5_is_responsive() {
     command -v fcitx5-remote >/dev/null 2>&1 && fcitx5-remote --check >/dev/null 2>&1
 }
@@ -376,6 +402,7 @@ restart_fcitx5() {
     local old_pids pid i waited_old=0
 
     old_pids="$(fcitx5_pids | tr '\n' ' ')"
+    adopt_fcitx5_session_env
 
     if fcitx5_uses_systemd; then
         info "Restarting fcitx5 via systemd user service (fcitx5.service)..."
@@ -385,8 +412,8 @@ restart_fcitx5() {
             warn "fcitx5 binary not found in PATH; skipping restart."
             return 0
         fi
-        info "Restarting fcitx5 (fcitx5 -r -d)..."
-        fcitx5 -r -d </dev/null >/dev/null 2>&1 || warn "fcitx5 -r -d returned non-zero."
+        info "Restarting fcitx5 (fcitx5 -d --replace)..."
+        fcitx5 -d --replace </dev/null >/dev/null 2>&1 || warn "fcitx5 -d --replace returned non-zero."
     else
         info "fcitx5 is not running and no DISPLAY/WAYLAND_DISPLAY is set; skipping restart."
         return 0
@@ -429,6 +456,7 @@ restart_fcitx5() {
 }
 
 reload_fcitx5_config() {
+    adopt_fcitx5_session_env --quiet
     if fcitx5_is_responsive; then
         if fcitx5-remote -r >/dev/null 2>&1; then
             ok "Reloaded running fcitx5 config (fcitx5-remote -r)."
@@ -505,6 +533,213 @@ sync_source_repo() {
 }
 
 # ---------------------------------------------------------------------------
+# Dependency version detection & Fcitx5 5.1.20/5.1.21 compatibility shim
+# ---------------------------------------------------------------------------
+
+ver_compare() {
+    awk -v a="$1" -v b="$2" '
+        BEGIN {
+            sub(/[-+~].*$/, "", a)
+            sub(/[-+~].*$/, "", b)
+            na = split(a, va, ".")
+            nb = split(b, vb, ".")
+            n = (na > nb ? na : nb)
+            for (i = 1; i <= n; i++) {
+                xa = (i <= na ? va[i] + 0 : 0)
+                xb = (i <= nb ? vb[i] + 0 : 0)
+                if (xa < xb) { print -1; exit 0 }
+                if (xa > xb) { print 1; exit 0 }
+            }
+            print 0
+        }
+    '
+}
+
+ver_lt() { [ "$(ver_compare "$1" "$2")" -lt 0 ]; }
+ver_ge() { [ "$(ver_compare "$1" "$2")" -ge 0 ]; }
+
+find_cmake_config_file() {
+    local filename="$1"
+    local d sub found=""
+    for d in /usr/lib /usr/lib64 /usr/local/lib /usr/local/lib64; do
+        [ -d "$d" ] || continue
+        for sub in "$d/cmake" "$d"/*-linux-*/cmake; do
+            [ -d "$sub" ] || continue
+            found="$(find "$sub" -maxdepth 2 -name "$filename" -print -quit 2>/dev/null || true)"
+            if [ -n "$found" ]; then
+                printf '%s\n' "$found"
+                return 0
+            fi
+        done
+    done
+    return 1
+}
+
+detect_cmake_pkg_version() {
+    local filename="$1"
+    local path=""
+    path="$(find_cmake_config_file "$filename" 2>/dev/null || true)"
+    [ -n "$path" ] || return 1
+    sed -n 's/^[[:space:]]*set(PACKAGE_VERSION[[:space:]]\+"\([^"]\+\)".*/\1/p' "$path" | head -n 1
+}
+
+detect_fcitx5_core_version() {
+    local v=""
+    if command -v pkg-config >/dev/null 2>&1; then
+        v="$(pkg-config --modversion Fcitx5Core 2>/dev/null || true)"
+    fi
+    if [ -z "$v" ]; then
+        v="$(detect_cmake_pkg_version 'Fcitx5CoreConfigVersion.cmake' 2>/dev/null || true)"
+    fi
+    if [ -z "$v" ] && command -v pacman >/dev/null 2>&1; then
+        v="$(pacman -Q fcitx5 2>/dev/null | awk '{print $2}' | sed 's/-.*//' || true)"
+    fi
+    [ -n "$v" ] || return 1
+    printf '%s\n' "$v"
+}
+
+detect_libime_version() {
+    local v=""
+    v="$(detect_cmake_pkg_version 'LibIMEPinyinConfigVersion.cmake' 2>/dev/null || true)"
+    if [ -z "$v" ] && command -v pacman >/dev/null 2>&1; then
+        v="$(pacman -Q libime 2>/dev/null | awk '{print $2}' | sed 's/-.*//' || true)"
+    fi
+    [ -n "$v" ] || return 1
+    printf '%s\n' "$v"
+}
+
+detect_required_cmake_var() {
+    local src_dir="$1"
+    local var_name="$2"
+    sed -n "s/^[[:space:]]*set(${var_name}[[:space:]]\\+\\([0-9.]\\+\\)).*/\\1/p" "$src_dir/CMakeLists.txt" | head -n 1
+}
+
+fcitx5_has_regex_constrain() {
+    local inc="" candidate
+    if command -v pkg-config >/dev/null 2>&1; then
+        inc="$(pkg-config --variable=includedir Fcitx5Config 2>/dev/null || true)"
+    fi
+    for candidate in \
+        "${inc:+$inc/fcitx-config/option.h}" \
+        /usr/include/Fcitx5/Config/fcitx-config/option.h \
+        /usr/local/include/Fcitx5/Config/fcitx-config/option.h; do
+        [ -n "$candidate" ] && [ -f "$candidate" ] || continue
+        if grep -q 'class.*RegexConstrain' "$candidate" 2>/dev/null; then
+            return 0
+        fi
+        return 1
+    done
+    return 1
+}
+
+apply_fcitx5_compat_shim() {
+    local src_dir="$1"
+    local staged_dir="$2"
+    local installed_fcitx_ver="$3"
+    local required_fcitx_ver="$4"
+
+    rm -rf "$staged_dir"
+    mkdir -p "$staged_dir"
+    tar -C "$src_dir" --exclude='.git' -cf - . | tar -C "$staged_dir" -xf -
+
+    awk -v req="$required_fcitx_ver" -v inst="$installed_fcitx_ver" '
+        BEGIN { replaced = 0 }
+        $0 == "set(REQUIRED_FCITX_VERSION " req ")" {
+            print "set(REQUIRED_FCITX_VERSION " inst ")"
+            replaced = 1
+            next
+        }
+        { print }
+        END { if (!replaced) exit 1 }
+    ' "$staged_dir/CMakeLists.txt" > "$staged_dir/CMakeLists.txt.tmp" \
+        || die "Failed to relax REQUIRED_FCITX_VERSION in staged CMakeLists.txt."
+    mv -f "$staged_dir/CMakeLists.txt.tmp" "$staged_dir/CMakeLists.txt"
+
+    if ! fcitx5_has_regex_constrain; then
+        cat > "$staged_dir/im/fcitx5_regex_constrain_compat.h" <<'EOF'
+#ifndef _FCITX5_CHINESE_ADDONS_REGEX_CONSTRAIN_COMPAT_H_
+#define _FCITX5_CHINESE_ADDONS_REGEX_CONSTRAIN_COMPAT_H_
+
+#include <fcitx-config/option.h>
+#include <fcitx-config/rawconfig.h>
+#include <regex>
+#include <string>
+
+namespace fcitx {
+class RegexConstrain {
+public:
+    using Type = std::string;
+    bool check(const std::string &value) const {
+        try {
+            std::regex re(value);
+        } catch (const std::regex_error &) {
+            return false;
+        }
+        return true;
+    }
+    void dumpDescription(RawConfig &config) const {
+        config.setValueByPath("IsRegex", "True");
+    }
+};
+} // namespace fcitx
+
+#endif
+EOF
+        local f patched=0
+        while IFS= read -r f; do
+            awk '
+                BEGIN { inserted = 0 }
+                $0 == "#include <fcitx-config/option.h>" && !inserted {
+                    print $0
+                    print "#include \"../fcitx5_regex_constrain_compat.h\""
+                    inserted = 1
+                    next
+                }
+                { print }
+                END { if (!inserted) exit 1 }
+            ' "$f" > "${f}.tmp" || die "Failed to inject RegexConstrain compat include into $f."
+            mv -f "${f}.tmp" "$f"
+            patched=$((patched + 1))
+        done < <(grep -rl 'RegexConstrain' "$staged_dir/im" --exclude='fcitx5_regex_constrain_compat.h' || true)
+
+        if [ "$patched" -eq 0 ]; then
+            warn "RegexConstrain compat shim header written, but no files under im/ referenced RegexConstrain."
+        fi
+    fi
+}
+
+inspect_build_deps() {
+    local src_dir="$1"
+    local req_fcitx req_libime inst_fcitx inst_libime
+
+    req_fcitx="$(detect_required_cmake_var "$src_dir" "REQUIRED_FCITX_VERSION")"
+    req_libime="$(detect_required_cmake_var "$src_dir" "REQUIRED_LIBIME_VERSION")"
+    inst_fcitx="$(detect_fcitx5_core_version 2>/dev/null || true)"
+    inst_libime="$(detect_libime_version 2>/dev/null || true)"
+
+    COMPAT_REQUIRED_FCITX="$req_fcitx"
+    COMPAT_INSTALLED_FCITX="$inst_fcitx"
+    COMPAT_NEED_SHIM="0"
+
+    info "Detected build deps: Fcitx5Core=${inst_fcitx:-not yet installed} (source requires ${req_fcitx:-unknown}), LibIME=${inst_libime:-not yet installed} (source requires ${req_libime:-unknown})."
+
+    if [ -n "$inst_libime" ] && [ -n "$req_libime" ] && ver_lt "$inst_libime" "$req_libime"; then
+        die "Installed LibIME ($inst_libime) is older than required ($req_libime). Upgrade libime and re-run."
+    fi
+
+    if [ -n "$inst_fcitx" ] && [ -n "$req_fcitx" ] && ver_lt "$inst_fcitx" "$req_fcitx"; then
+        if [ "$req_fcitx" = "5.1.22" ] && ver_ge "$inst_fcitx" "5.1.20"; then
+            COMPAT_NEED_SHIM="1"
+            info "Applying Fcitx5Core ${inst_fcitx} compatibility shim (relax REQUIRED_FCITX_VERSION 5.1.22 -> ${inst_fcitx} + inline RegexConstrain) in staged build tree; git clone stays clean."
+        elif ver_lt "$inst_fcitx" "5.1.20"; then
+            die "Installed Fcitx5Core ($inst_fcitx) is older than minimum compatible version 5.1.20. Upgrade fcitx5 and re-run."
+        else
+            warn "Source requires Fcitx5Core $req_fcitx (> 5.1.22) while system has $inst_fcitx; auto-compat shim only covers 5.1.22's RegexConstrain. Continuing without patching."
+        fi
+    fi
+}
+
+# ---------------------------------------------------------------------------
 # Build & Install: Arch Linux (pacman + makepkg)
 # ---------------------------------------------------------------------------
 
@@ -567,6 +802,7 @@ install_arch() {
     fi
 
     detect_arch_gui_flags "$gui_mode"
+    inspect_build_deps "$src_dir"
 
     local base_ver rev_count short_sha pkgver
     base_ver="$(sed -n 's/^project(fcitx5-chinese-addons[[:space:]]\+VERSION[[:space:]]\+\([0-9.]\+\).*/\1/p' "$src_dir/CMakeLists.txt" | head -n 1)"
@@ -620,14 +856,91 @@ source=()
 _src_dir=$(printf '%q' "$src_dir")
 _cache_dir=$(printf '%q' "$CACHE_DIR")
 
+prepare() {
+  local req_fcitx inst_fcitx cmp_lt cmp_ge opt_h f
+  req_fcitx="\$(sed -n 's/^[[:space:]]*set(REQUIRED_FCITX_VERSION[[:space:]]\\+\\([0-9.]\\+\\)).*/\\1/p' "\$_src_dir/CMakeLists.txt" | head -n 1)"
+  inst_fcitx="\$(pkg-config --modversion Fcitx5Core 2>/dev/null || sed -n 's/^[[:space:]]*set(PACKAGE_VERSION[[:space:]]\\+"\\([^"]\\+\\)".*/\\1/p' /usr/lib/cmake/Fcitx5Core/Fcitx5CoreConfigVersion.cmake 2>/dev/null | head -n 1)"
+  [ -n "\$req_fcitx" ] && [ -n "\$inst_fcitx" ] || return 0
+
+  cmp_lt="\$(awk -v a="\$inst_fcitx" -v b="\$req_fcitx" 'BEGIN{sub(/[-+~].*/,"",a);sub(/[-+~].*/,"",b);na=split(a,va,".");nb=split(b,vb,".");n=(na>nb?na:nb);for(i=1;i<=n;i++){xa=(i<=na?va[i]+0:0);xb=(i<=nb?vb[i]+0:0);if(xa<xb){print 1;exit}if(xa>xb){print 0;exit}}print 0}')"
+  cmp_ge="\$(awk -v a="\$inst_fcitx" -v b="5.1.20" 'BEGIN{sub(/[-+~].*/,"",a);sub(/[-+~].*/,"",b);na=split(a,va,".");nb=split(b,vb,".");n=(na>nb?na:nb);for(i=1;i<=n;i++){xa=(i<=na?va[i]+0:0);xb=(i<=nb?vb[i]+0:0);if(xa<xb){print 0;exit}if(xa>xb){print 1;exit}}print 1}')"
+
+  if [ "\$req_fcitx" = "5.1.22" ] && [ "\$cmp_lt" = "1" ] && [ "\$cmp_ge" = "1" ]; then
+    echo "[fcitx5-ime] PKGBUILD prepare(): staging Fcitx5Core \$inst_fcitx compat tree (5.1.22 -> \$inst_fcitx + inline RegexConstrain)..."
+    rm -rf "\$srcdir/src-compat"
+    mkdir -p "\$srcdir/src-compat"
+    tar -C "\$_src_dir" --exclude='.git' -cf - . | tar -C "\$srcdir/src-compat" -xf -
+
+    awk -v req="\$req_fcitx" -v inst="\$inst_fcitx" '
+      BEGIN { replaced = 0 }
+      \$0 == "set(REQUIRED_FCITX_VERSION " req ")" { print "set(REQUIRED_FCITX_VERSION " inst ")"; replaced = 1; next }
+      { print }
+      END { if (!replaced) exit 1 }
+    ' "\$srcdir/src-compat/CMakeLists.txt" > "\$srcdir/src-compat/CMakeLists.txt.tmp"
+    mv -f "\$srcdir/src-compat/CMakeLists.txt.tmp" "\$srcdir/src-compat/CMakeLists.txt"
+
+    opt_h="\$(pkg-config --variable=includedir Fcitx5Config 2>/dev/null || printf '/usr/include/Fcitx5/Config')/fcitx-config/option.h"
+    if [ ! -f "\$opt_h" ] || ! grep -q 'class.*RegexConstrain' "\$opt_h" 2>/dev/null; then
+      cat > "\$srcdir/src-compat/im/fcitx5_regex_constrain_compat.h" <<'COMPAT_HDR'
+#ifndef _FCITX5_CHINESE_ADDONS_REGEX_CONSTRAIN_COMPAT_H_
+#define _FCITX5_CHINESE_ADDONS_REGEX_CONSTRAIN_COMPAT_H_
+
+#include <fcitx-config/option.h>
+#include <fcitx-config/rawconfig.h>
+#include <regex>
+#include <string>
+
+namespace fcitx {
+class RegexConstrain {
+public:
+    using Type = std::string;
+    bool check(const std::string &value) const {
+        try {
+            std::regex re(value);
+        } catch (const std::regex_error &) {
+            return false;
+        }
+        return true;
+    }
+    void dumpDescription(RawConfig &config) const {
+        config.setValueByPath("IsRegex", "True");
+    }
+};
+} // namespace fcitx
+
+#endif
+COMPAT_HDR
+      while IFS= read -r f; do
+        awk '
+          BEGIN { inserted = 0 }
+          \$0 == "#include <fcitx-config/option.h>" && !inserted {
+            print \$0
+            print "#include \"../fcitx5_regex_constrain_compat.h\""
+            inserted = 1
+            next
+          }
+          { print }
+          END { if (!inserted) exit 1 }
+        ' "\$f" > "\${f}.tmp"
+        mv -f "\${f}.tmp" "\$f"
+      done < <(grep -rl 'RegexConstrain' "\$srcdir/src-compat/im" --exclude='fcitx5_regex_constrain_compat.h' || true)
+    fi
+  fi
+}
+
 build() {
-  for tar in "\$_cache_dir"/py_stroke-*.tar.gz "\$_cache_dir"/py_table-*.tar.gz; do
-    if [ -f "\$tar" ] && [ ! -f "\$_src_dir/modules/pinyinhelper/\$(basename "\$tar")" ]; then
-      cp -f "\$tar" "\$_src_dir/modules/pinyinhelper/"
+  local _build_src="\$_src_dir"
+  if [ -d "\$srcdir/src-compat" ]; then
+    _build_src="\$srcdir/src-compat"
+  fi
+
+  for tar in "\$_cache_dir"/py_stroke-*.tar.gz "\$_cache_dir"/py_table-*.tar.gz "\$_src_dir/modules/pinyinhelper"/py_stroke-*.tar.gz "\$_src_dir/modules/pinyinhelper"/py_table-*.tar.gz; do
+    if [ -f "\$tar" ] && [ ! -f "\$_build_src/modules/pinyinhelper/\$(basename "\$tar")" ]; then
+      cp -f "\$tar" "\$_build_src/modules/pinyinhelper/"
     fi
   done
 
-  cmake -B "\$srcdir/build" -S "\$_src_dir" -GNinja \\
+  cmake -B "\$srcdir/build" -S "\$_build_src" -GNinja \\
     -DCMAKE_BUILD_TYPE=RelWithDebInfo \\
     -DCMAKE_INSTALL_PREFIX=/usr \\
     -DCMAKE_INSTALL_LIBDIR=/usr/lib \\
@@ -637,7 +950,7 @@ build() {
   ninja -C "\$srcdir/build"
 
   mkdir -p "\$_cache_dir"
-  for tar in "\$_src_dir/modules/pinyinhelper"/py_stroke-*.tar.gz "\$_src_dir/modules/pinyinhelper"/py_table-*.tar.gz; do
+  for tar in "\$_build_src/modules/pinyinhelper"/py_stroke-*.tar.gz "\$_build_src/modules/pinyinhelper"/py_table-*.tar.gz; do
     if [ -f "\$tar" ]; then
       cp -f "\$tar" "\$_cache_dir/"
     fi
@@ -661,10 +974,15 @@ package() {
 }
 EOF
 
+    local makepkg_args=(-sif --noconfirm)
+    if [ "$run_tests" = "1" ]; then
+        makepkg_args+=(--check)
+    fi
+
     info "Building & installing Arch package fcitx5-chinese-addons ${pkgver}-1 (GUI=${ARCH_ENABLE_GUI}, Browser=${ARCH_ENABLE_BROWSER}, Tests=${cmake_test_flag})..."
     (
         cd "$build_arch_dir"
-        run_tty makepkg -sif --noconfirm
+        run_tty makepkg "${makepkg_args[@]}"
     )
 
     # Clean up intermediate build trees to save disk space
@@ -715,19 +1033,7 @@ detect_cmake_layout() {
 }
 
 has_cmake_config() {
-    local filename="$1"
-    local d sub found=""
-    for d in /usr/lib /usr/lib64 /usr/local/lib /usr/local/lib64; do
-        [ -d "$d" ] || continue
-        for sub in "$d/cmake" "$d"/*-linux-*/cmake; do
-            [ -d "$sub" ] || continue
-            found="$(find "$sub" -maxdepth 2 -name "$filename" -print -quit 2>/dev/null || true)"
-            if [ -n "$found" ]; then
-                return 0
-            fi
-        done
-    done
-    return 1
+    find_cmake_config_file "$1" >/dev/null 2>&1
 }
 
 print_apt_deps_hint() {
@@ -768,6 +1074,7 @@ install_cmake() {
     local user_libdir="$5"
 
     check_cmake_prereqs
+    inspect_build_deps "$src_dir"
     detect_cmake_layout "$user_prefix" "$user_libdir"
 
     local enable_gui="OFF"
@@ -788,12 +1095,19 @@ install_cmake() {
     [ "$run_tests" = "1" ] && cmake_test_flag="ON"
 
     local build_dir="$STATE_DIR/build-cmake"
+    local staged_src_dir="$STATE_DIR/build-cmake-src"
+    local build_src_dir="$src_dir"
     mkdir -p "$build_dir" "$CACHE_DIR"
 
+    if [ "${COMPAT_NEED_SHIM:-0}" = "1" ]; then
+        apply_fcitx5_compat_shim "$src_dir" "$staged_src_dir" "$COMPAT_INSTALLED_FCITX" "$COMPAT_REQUIRED_FCITX"
+        build_src_dir="$staged_src_dir"
+    fi
+
     local tar
-    for tar in "$CACHE_DIR"/py_stroke-*.tar.gz "$CACHE_DIR"/py_table-*.tar.gz; do
-        if [ -f "$tar" ] && [ ! -f "$src_dir/modules/pinyinhelper/$(basename -- "$tar")" ]; then
-            cp -f "$tar" "$src_dir/modules/pinyinhelper/"
+    for tar in "$CACHE_DIR"/py_stroke-*.tar.gz "$CACHE_DIR"/py_table-*.tar.gz "$src_dir/modules/pinyinhelper"/py_stroke-*.tar.gz "$src_dir/modules/pinyinhelper"/py_table-*.tar.gz; do
+        if [ -f "$tar" ] && [ ! -f "$build_src_dir/modules/pinyinhelper/$(basename -- "$tar")" ]; then
+            cp -f "$tar" "$build_src_dir/modules/pinyinhelper/"
         fi
     done
 
@@ -803,13 +1117,14 @@ install_cmake() {
     fi
 
     info "Configuring CMake (prefix=$CMAKE_PREFIX, libdir=$CMAKE_LIBDIR, GUI=$enable_gui, Browser=$enable_browser, Tests=$cmake_test_flag)..."
-    if ! cmake -B "$build_dir" -S "$src_dir" "${gen_args[@]}" \
+    if ! cmake -B "$build_dir" -S "$build_src_dir" "${gen_args[@]}" \
         -DCMAKE_BUILD_TYPE=RelWithDebInfo \
         -DCMAKE_INSTALL_PREFIX="$CMAKE_PREFIX" \
         -DCMAKE_INSTALL_LIBDIR="$CMAKE_LIBDIR" \
         -DENABLE_GUI="$enable_gui" \
         -DENABLE_BROWSER="$enable_browser" \
         -DENABLE_TEST="$cmake_test_flag"; then
+        rm -rf "$staged_src_dir"
         print_apt_deps_hint
         die "CMake configuration failed."
     fi
@@ -819,7 +1134,7 @@ install_cmake() {
     info "Building fcitx5-chinese-addons..."
     cmake --build "$build_dir" --parallel "$jobs"
 
-    for tar in "$src_dir/modules/pinyinhelper"/py_stroke-*.tar.gz "$src_dir/modules/pinyinhelper"/py_table-*.tar.gz; do
+    for tar in "$build_src_dir/modules/pinyinhelper"/py_stroke-*.tar.gz "$build_src_dir/modules/pinyinhelper"/py_table-*.tar.gz; do
         [ -f "$tar" ] && cp -f "$tar" "$CACHE_DIR/"
     done
 
@@ -840,7 +1155,7 @@ install_cmake() {
         cp -f "$build_dir/install_manifest.txt" "$STATE_DIR/install_manifest.txt"
     fi
 
-    rm -rf "$build_dir"
+    rm -rf "$build_dir" "$staged_src_dir"
     ok "Installed via CMake into $CMAKE_PREFIX (libdir: $CMAKE_LIBDIR)."
 }
 
@@ -957,6 +1272,7 @@ cmd_status() {
     local pids
     pids="$(fcitx5_pids | tr '\n' ' ' | sed 's/ $//')"
     if [ -n "$pids" ]; then
+        adopt_fcitx5_session_env --quiet
         local resp="no"
         fcitx5_is_responsive && resp="yes"
         printf 'fcitx5 process   : running (PID: %s, DBus responsive: %s)\n' "$pids" "$resp"
@@ -994,6 +1310,7 @@ cmd_status() {
 }
 
 cmd_update() {
+    local orig_args=("$@")
     local repo_url="$DEFAULT_REPO_URL"
     local branch="$DEFAULT_BRANCH"
     local repo_dir="$REPO_DIR"
@@ -1039,6 +1356,14 @@ cmd_update() {
 
     sync_source_repo "$repo_url" "$branch" "$repo_dir" "$no_fetch" "$is_managed"
     install_helper_cli "$repo_dir"
+
+    if [ "${FCITX5_IME_REEXEC:-0}" != "1" ] \
+        && [ -f "$SCRIPT_SOURCE" ] \
+        && [ -x "$CTL_TARGET" ] \
+        && ! cmp -s "$SCRIPT_SOURCE" "$CTL_TARGET" 2>/dev/null; then
+        info "Updated helper script ($SYNC_NEW_SHA); re-running with the new version..."
+        FCITX5_IME_REEXEC=1 exec "$CTL_TARGET" update --no-fetch ${orig_args[@]+"${orig_args[@]}"}
+    fi
 
     local installed_sha="" so_path="" need_build="1"
     installed_sha="$(cat "$STATE_DIR/installed-commit" 2>/dev/null || true)"
