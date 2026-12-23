@@ -16,6 +16,7 @@
 #include "pinyincandidate.h"
 #include "pinyinhelper_public.h"
 #include "punctuation_public.h"
+#include "shuangpintypo.h"
 #include "spell_public.h"
 #include "workerthread.h"
 #include <algorithm>
@@ -251,21 +252,6 @@ size_t boundedEditDistance(std::string_view lhs, std::string_view rhs,
     return previous[rhs.size()];
 }
 
-bool isCompleteShuangpinCode(std::string_view input,
-                             const libime::ShuangpinProfile &profile) {
-    if (input.empty() || input.size() % 2 != 0) {
-        return false;
-    }
-    for (size_t offset = 0; offset < input.size(); offset += 2) {
-        if (libime::PinyinEncoder::shuangpinToPinyin(input.substr(offset, 2),
-                                                     profile)
-                .empty()) {
-            return false;
-        }
-    }
-    return true;
-}
-
 bool isCompleteFullPinyinCode(std::string_view input) {
     if (input.empty()) {
         return false;
@@ -485,6 +471,11 @@ ClassifiedCandidate classifyCandidate(const CandidateWord &candidate) {
     }
     if (const auto *sp = dynamic_cast<const SpellCandidateWord *>(&candidate)) {
         return {"spell", sp->forceFirst(), false};
+    }
+    if (const auto *spTypo =
+            dynamic_cast<const ShuangpinCorrectionCandidateWord *>(
+                &candidate)) {
+        return {"shuangpin_typo", spTypo->forceFirst(), false};
     }
     if (const auto *st =
             dynamic_cast<const StrokeCandidateWord *>(&candidate)) {
@@ -954,124 +945,173 @@ void PinyinEngine::updateUI(InputContext *inputContext) {
         }
         /// }}}
 
-        /// Create spell candidate {{{
+        /// Create spell and shuangpin typo candidates {{{
         auto [parsedPy, parsedPyCursor] = state->context().preeditWithCursor(
             libime::PinyinPreeditMode::RawText);
+        const auto [hasUpper, engNess] =
+            englishNess(parsedPy, context.useShuangpin());
+        const auto shuangpinProfile = ime_->shuangpinProfile();
+        const bool completeShuangpinCode =
+            context.useShuangpin() && shuangpinProfile &&
+            isCompleteShuangpinCode(pyBeforeCursor, *shuangpinProfile);
+        const bool completeFullPinyinCode =
+            !context.useShuangpin() && !pinyinCandidates.empty() &&
+            pinyinCandidates.front().sentence().back()->to()->index() ==
+                pyBeforeCursor.size() &&
+            isCompleteFullPinyinCode(pyBeforeCursor);
+        const bool eligibleEnglishInput =
+            fullResult && !hasUpper &&
+            !customCandidateMap.contains(pyBeforeCursor) &&
+            isAsciiEnglishWord(pyBeforeCursor);
+        const bool adaptiveEnglish =
+            eligibleEnglishInput && learnedEnglishPreference(pyBeforeCursor);
+        const bool canUseFuzzyEnglish =
+            eligibleEnglishInput && *config_.fuzzyEnglishEnabled &&
+            pyBeforeCursor.size() >=
+                static_cast<size_t>(*config_.fuzzyEnglishMinLength);
+        const bool useEnglishPolicy = canUseFuzzyEnglish || adaptiveEnglish;
+        const bool requestEnglish = useEnglishPolicy && !engNess;
+
+        std::vector<std::string> spellResults;
+        const auto normalizedInput = lowercaseAscii(pyBeforeCursor);
+        bool hasExactEnglish = false;
+        size_t spellCandidateLimit = 0;
+
         if (*config_.spellEnabled && spell() &&
             parsedPyCursor >= selectedSentence.size() &&
-            selectedLength <= context.cursor()) {
-            auto [hasUpper, engNess] =
-                englishNess(parsedPy, context.useShuangpin());
-            const bool eligibleEnglishInput =
-                fullResult && !hasUpper &&
-                !customCandidateMap.contains(pyBeforeCursor) &&
-                isAsciiEnglishWord(pyBeforeCursor);
-            const bool adaptiveEnglish =
-                eligibleEnglishInput &&
-                learnedEnglishPreference(pyBeforeCursor);
-            const bool canUseFuzzyEnglish =
-                eligibleEnglishInput && *config_.fuzzyEnglishEnabled &&
-                pyBeforeCursor.size() >=
-                    static_cast<size_t>(*config_.fuzzyEnglishMinLength);
-            const bool useEnglishPolicy = canUseFuzzyEnglish || adaptiveEnglish;
-            const bool requestEnglish = useEnglishPolicy && !engNess;
-            if (engNess || requestEnglish) {
-                parsedPyCursor -= selectedSentence.length();
-                parsedPy = parsedPy.substr(
-                    selectedSentence.size(),
-                    parsedPyCursor > selectedSentence.length()
-                        ? parsedPyCursor - selectedSentence.length()
-                        : std::string::npos);
-                const auto candidateLimit =
-                    useEnglishPolicy ? static_cast<size_t>(
-                                           *config_.fuzzyEnglishMaxCandidates)
-                                     : static_cast<size_t>(engNess);
-                // Fetch a few extra hints so confidence is not inferred from a
-                // result list truncated to one configured candidate.
-                const auto spellLimit =
-                    useEnglishPolicy ? std::max<size_t>(candidateLimit + 1, 5)
-                                     : candidateLimit;
-                auto results = spell()->call<ISpell::hintWithProvider>(
-                    "en", SpellProvider::Custom, pyBeforeCursor, spellLimit);
+            selectedLength <= context.cursor() && (engNess || requestEnglish)) {
+            spellCandidateLimit =
+                useEnglishPolicy
+                    ? static_cast<size_t>(*config_.fuzzyEnglishMaxCandidates)
+                    : static_cast<size_t>(engNess);
+            // Fetch a few extra hints so confidence is not inferred from a
+            // result list truncated to one configured candidate.
+            const auto spellLimit =
+                useEnglishPolicy ? std::max<size_t>(spellCandidateLimit + 1, 5)
+                                 : spellCandidateLimit;
+            spellResults = spell()->call<ISpell::hintWithProvider>(
+                "en", SpellProvider::Custom, pyBeforeCursor, spellLimit);
 
-                const auto normalizedInput = lowercaseAscii(pyBeforeCursor);
-                if (useEnglishPolicy) {
-                    const size_t maxDistance =
-                        pyBeforeCursor.size() >= 8 ? 2 : 1;
-                    std::erase_if(results, [&](const auto &result) {
-                        return boundedEditDistance(normalizedInput,
-                                                   lowercaseAscii(result),
-                                                   maxDistance) > maxDistance;
-                    });
-                }
+            if (useEnglishPolicy) {
+                const size_t maxDistance = pyBeforeCursor.size() >= 8 ? 2 : 1;
+                std::erase_if(spellResults, [&](const auto &result) {
+                    return boundedEditDistance(normalizedInput,
+                                               lowercaseAscii(result),
+                                               maxDistance) > maxDistance;
+                });
+            }
 
-                const bool hasExactEnglish =
-                    std::ranges::any_of(results, [&](const auto &result) {
-                        return lowercaseAscii(result) == normalizedInput;
-                    });
+            hasExactEnglish =
+                std::ranges::any_of(spellResults, [&](const auto &result) {
+                    return lowercaseAscii(result) == normalizedInput;
+                });
 
-                // Our hint doesn't work well with mixed case, so, always put a
-                // word as is.
-                if (hasUpper && !pyBeforeCursor.empty()) {
-                    if (std::find(results.begin(), results.end(),
-                                  pyBeforeCursor) == results.end()) {
-                        if (!charutils::isupper(pyBeforeCursor[0])) {
-                            results.insert(results.begin(), pyBeforeCursor);
-                        } else {
-                            results.push_back(pyBeforeCursor);
-                        }
+            // Our hint doesn't work well with mixed case, so, always put a
+            // word as is.
+            if (hasUpper && !pyBeforeCursor.empty()) {
+                if (std::find(spellResults.begin(), spellResults.end(),
+                              pyBeforeCursor) == spellResults.end()) {
+                    if (!charutils::isupper(pyBeforeCursor[0])) {
+                        spellResults.insert(spellResults.begin(),
+                                            pyBeforeCursor);
+                    } else {
+                        spellResults.push_back(pyBeforeCursor);
                     }
                 }
+            }
+        }
 
-                const auto shuangpinProfile = ime_->shuangpinProfile();
-                const bool completeShuangpinCode =
-                    context.useShuangpin() && shuangpinProfile &&
-                    isCompleteShuangpinCode(pyBeforeCursor, *shuangpinProfile);
-                const bool completeFullPinyinCode =
-                    !context.useShuangpin() && !pinyinCandidates.empty() &&
-                    pinyinCandidates.front().sentence().back()->to()->index() ==
-                        pyBeforeCursor.size() &&
-                    isCompleteFullPinyinCode(pyBeforeCursor);
-                const bool upperPromotion = hasUpper && hasExactEnglish;
-                const bool adaptivePromotion = adaptiveEnglish &&
-                                               hasExactEnglish &&
-                                               !completeShuangpinCode;
-                const bool fuzzyPromotion =
-                    canUseFuzzyEnglish && *config_.fuzzyEnglishPromote &&
-                    !completeShuangpinCode && !completeFullPinyinCode &&
-                    hasUniqueNearEnglish(pyBeforeCursor, results);
-                int position =
-                    (upperPromotion || adaptivePromotion || fuzzyPromotion)
-                        ? 0
-                        : (hasExactEnglish ? 1 : 3);
-                if (useEnglishPolicy && results.size() > candidateLimit) {
-                    results.resize(candidateLimit);
+        const bool upperPromotion = hasUpper && hasExactEnglish;
+        const bool adaptivePromotion =
+            adaptiveEnglish && hasExactEnglish && !completeShuangpinCode;
+
+        const bool isLowerAsciiInput =
+            !pyBeforeCursor.empty() &&
+            std::ranges::all_of(pyBeforeCursor,
+                                [](char c) { return c >= 'a' && c <= 'z'; });
+        std::vector<ShuangpinTypoCandidate> shuangpinCorrections;
+        if (*config_.shuangpinTypoCorrectionEnabled && context.useShuangpin() &&
+            *config_.shuangpinProfile == ShuangpinProfileEnum::Xiaohe &&
+            shuangpinProfile && fullResult && pyBeforeCursor.size() >= 4 &&
+            pyBeforeCursor.size() <= 12 && isLowerAsciiInput && !hasUpper &&
+            !adaptivePromotion) {
+            std::unordered_set<std::string> fullLengthWords;
+            for (const auto &cand : pinyinCandidates) {
+                if (!cand.sentence().empty() &&
+                    cand.sentence().back()->to()->index() ==
+                        pyBeforeCursor.size()) {
+                    fullLengthWords.insert(cand.toString());
                 }
-                bool firstSpellResult = true;
-                bool forcedFirstAssigned = false;
-                for (const auto &result : results) {
-                    if (customCandidateMap.contains(result)) {
-                        continue;
-                    }
-                    const bool exactMatch =
-                        lowercaseAscii(result) == normalizedInput;
-                    const bool forceFirst =
-                        (((adaptivePromotion || upperPromotion) && exactMatch &&
-                          !forcedFirstAssigned) ||
-                         (fuzzyPromotion && firstSpellResult));
-                    if (forceFirst) {
-                        forcedFirstAssigned = true;
-                    }
-                    const auto order =
-                        CandidateOrder{static_cast<size_t>(position++),
-                                       customCandidateMap.size()};
-                    customCandidateMap.emplace(
-                        result,
-                        std::make_unique<SpellCandidateWord>(
-                            this, result, pyBeforeCursor.size(), order,
-                            englishTranslationComment(result), forceFirst));
-                    firstSpellResult = false;
+            }
+            const libime::SentenceResult *origBest =
+                selectedLength == 0 && !pinyinCandidates.empty()
+                    ? &pinyinCandidates.front()
+                    : nullptr;
+            shuangpinCorrections = findShuangpinTypoCorrections(
+                ime_.get(), pyBeforeCursor, origBest, completeShuangpinCode,
+                context.contextWordsWithPinyin(), &fullLengthWords);
+        }
+        const bool hasTop1ShuangpinCorrection =
+            !shuangpinCorrections.empty() &&
+            shuangpinCorrections.front().promoteTop1;
+
+        const bool fuzzyPromotion =
+            !spellResults.empty() && canUseFuzzyEnglish &&
+            *config_.fuzzyEnglishPromote && !completeShuangpinCode &&
+            !completeFullPinyinCode &&
+            !(hasTop1ShuangpinCorrection && !hasExactEnglish) &&
+            hasUniqueNearEnglish(pyBeforeCursor, spellResults);
+
+        if (!shuangpinCorrections.empty() && !upperPromotion &&
+            !adaptivePromotion && !(fuzzyPromotion && hasExactEnglish)) {
+            for (const auto &corr : shuangpinCorrections) {
+                if (customCandidateMap.contains(corr.word)) {
+                    continue;
                 }
+                const size_t targetPos = corr.promoteTop1 ? 0 : 1;
+                if (targetPos == 0 && fuzzyPromotion) {
+                    continue;
+                }
+                const auto order =
+                    CandidateOrder{targetPos, customCandidateMap.size()};
+                customCandidateMap.emplace(
+                    corr.word,
+                    std::make_unique<ShuangpinCorrectionCandidateWord>(
+                        this, corr.word, corr.encodedPinyin,
+                        pyBeforeCursor.size(), order));
+            }
+        }
+
+        if (!spellResults.empty()) {
+            int position =
+                (upperPromotion || adaptivePromotion || fuzzyPromotion)
+                    ? 0
+                    : (hasExactEnglish ? 1 : 3);
+            if (useEnglishPolicy && spellResults.size() > spellCandidateLimit) {
+                spellResults.resize(spellCandidateLimit);
+            }
+            bool firstSpellResult = true;
+            bool forcedFirstAssigned = false;
+            for (const auto &result : spellResults) {
+                if (customCandidateMap.contains(result)) {
+                    continue;
+                }
+                const bool exactMatch =
+                    lowercaseAscii(result) == normalizedInput;
+                const bool forceFirst =
+                    (((adaptivePromotion || upperPromotion) && exactMatch &&
+                      !forcedFirstAssigned) ||
+                     (fuzzyPromotion && firstSpellResult));
+                if (forceFirst) {
+                    forcedFirstAssigned = true;
+                }
+                const auto order = CandidateOrder{
+                    static_cast<size_t>(position++), customCandidateMap.size()};
+                customCandidateMap.emplace(
+                    result, std::make_unique<SpellCandidateWord>(
+                                this, result, pyBeforeCursor.size(), order,
+                                englishTranslationComment(result), forceFirst));
+                firstSpellResult = false;
             }
         }
         /// }}}
@@ -4902,7 +4942,7 @@ void PinyinEngine::emitDiagnosticConfig() {
     ev.adaptiveEn = *config_.adaptiveEnglishEnabled;
     ev.adaptiveEnThreshold = *config_.adaptiveEnglishThreshold;
     ev.symbolsEnabled = *config_.symbolsEnabled;
-    ev.shuangpinTypoCorrection = false;
+    ev.shuangpinTypoCorrection = *config_.shuangpinTypoCorrectionEnabled;
     ev.cloudEn = *config_.cloudPinyinEnabled;
     ev.cloudIdx = *config_.cloudPinyinIndex;
     ev.nbest = *config_.nbest;

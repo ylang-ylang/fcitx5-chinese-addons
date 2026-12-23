@@ -201,6 +201,24 @@ private:
     std::string word_;
 };
 
+class ShuangpinCorrectionCandidateWord
+    : public PinyinAbstractCandidateWord,
+      public InsertableAsCustomPhraseInterface {
+public:
+    ShuangpinCorrectionCandidateWord(PinyinEngine *engine, std::string word,
+                                     std::string encodedPinyin,
+                                     size_t selectLength, CandidateOrder order);
+
+    void select(InputContext *inputContext) const override;
+
+    std::string customPhraseString() const override { return word_; }
+
+private:
+    PinyinEngine *engine_;
+    std::string word_;
+    std::string encodedPinyin_;
+};
+
 class EnglishExpansionCandidateWord : public CandidateWord {
 public:
     EnglishExpansionCandidateWord(PinyinEngine *engine, std::string word,

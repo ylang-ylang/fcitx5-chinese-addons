@@ -1501,6 +1501,132 @@ void testDeferredLearningAndPlaceholderGuard(Instance *instance) {
     });
 }
 
+void testShuangpinTypoCorrection(Instance *instance) {
+    instance->eventDispatcher().schedule([instance]() {
+        auto *pinyin = instance->addonManager().addon("pinyin");
+        auto *testfrontend = instance->addonManager().addon("testfrontend");
+        auto uuid =
+            testfrontend->call<ITestFrontend::createInputContext>("testapp");
+        auto *ic = instance->inputContextManager().findByUUID(uuid);
+        FCITX_ASSERT(ic);
+        instance->setCurrentInputMethod(ic, "shuangpin", true);
+
+        const auto type = [&](std::string_view input) {
+            for (const auto key : input) {
+                testfrontend->call<ITestFrontend::keyEvent>(
+                    uuid, Key(std::string(1, key)), false);
+            }
+        };
+        const auto candidateAt = [&](int idx) {
+            return ic->inputPanel()
+                .candidateList()
+                ->toBulk()
+                ->candidateFromAll(idx)
+                .text()
+                .toString();
+        };
+
+        const auto xdgDataHome =
+            std::filesystem::path(TESTING_BINARY_DIR) / "test_sptypo_xdg_data";
+        const auto logPath =
+            xdgDataHome / "fcitx5" / "pinyin" / "diagnostic.jsonl";
+        std::error_code ec;
+        std::filesystem::remove_all(xdgDataHome, ec);
+        ::setenv("XDG_DATA_HOME", xdgDataHome.c_str(), 1);
+
+        RawConfig config;
+        config.setValueByPath("ShuangpinProfile", "Xiaohe");
+        config.setValueByPath("ShuangpinTypoCorrectionEnabled", "True");
+        config.setValueByPath("FuzzyEnglishEnabled", "True");
+        config.setValueByPath("FuzzyEnglishMinLength", "4");
+        config.setValueByPath("FuzzyEnglishPromote", "True");
+        config.setValueByPath("DiagnosticLogEnabled", "True");
+        config.setValueByPath("DiagnosticLogRedactText", "False");
+        pinyin->setConfig(config);
+
+        // Tier-1 Top-1 promotions for transpositions and odd extra keys.
+        type("xzmd");
+        FCITX_ASSERT(candidateAt(0) == "现在");
+        testfrontend->call<ITestFrontend::pushCommitExpectation>("现在");
+        testfrontend->call<ITestFrontend::keyEvent>(uuid, Key("space"), false);
+
+        type("ruog");
+        FCITX_ASSERT(candidateAt(0) == "如果");
+        FCITX_ASSERT(findCandidateOrDie(ic, "rung") >= 3);
+        ic->reset();
+
+        type("soyhi");
+        FCITX_ASSERT(candidateAt(0) == "所以");
+        FCITX_ASSERT(findCandidateOrDie(ic, "sochi") >= 3);
+        ic->reset();
+
+        type("wofm");
+        FCITX_ASSERT(candidateAt(0) == "我们");
+        ic->reset();
+
+        type("veeg");
+        FCITX_ASSERT(candidateAt(0) == "这个");
+        ic->reset();
+
+        // Tier-2 safe Rank-2 suggestions must NOT steal Top-1.
+        type("qtll");
+        FCITX_ASSERT(candidateAt(0) == "缺粮");
+        FCITX_ASSERT(candidateAt(1) == "全量");
+        ic->reset();
+
+        type("ueui");
+        FCITX_ASSERT(candidateAt(0) == "设施");
+        FCITX_ASSERT(candidateAt(1) == "也是");
+        ic->reset();
+
+        // Normal common words remain Top-1.
+        type("hcde");
+        FCITX_ASSERT(candidateAt(0) == "好的");
+        ic->reset();
+
+        // Disabling ShuangpinTypoCorrectionEnabled turns off corrections and
+        // restores FuzzyEnglishPromote on ruog/soyhi.
+        config.setValueByPath("ShuangpinTypoCorrectionEnabled", "False");
+        config.setValueByPath("DiagnosticLogEnabled", "False");
+        pinyin->setConfig(config);
+
+        type("xzmd");
+        FCITX_ASSERT(candidateAt(0) != "现在");
+        ic->reset();
+
+        type("ruog");
+        FCITX_ASSERT(candidateAt(0) == "rung");
+        ic->reset();
+
+        type("soyhi");
+        FCITX_ASSERT(candidateAt(0) == "sochi");
+        ic->reset();
+
+        // Verify diagnostic log recorded shuangpin_typo_correction=true and
+        // commit type="shuangpin_typo".
+        FCITX_ASSERT(std::filesystem::exists(logPath));
+        std::ifstream in(logPath);
+        std::string all;
+        std::string line;
+        while (std::getline(in, line)) {
+            all.append(line);
+            all.push_back('\n');
+        }
+        FCITX_ASSERT(all.find("\"shuangpin_typo_correction\":true") !=
+                     std::string::npos);
+        FCITX_ASSERT(all.find("\"type\":\"shuangpin_typo\"") !=
+                     std::string::npos);
+
+        // Restore defaults.
+        RawConfig resetConfig;
+        resetConfig.setValueByPath("ShuangpinTypoCorrectionEnabled", "True");
+        resetConfig.setValueByPath("FuzzyEnglishEnabled", "False");
+        resetConfig.setValueByPath("FuzzyEnglishPromote", "False");
+        resetConfig.setValueByPath("DiagnosticLogEnabled", "False");
+        pinyin->setConfig(resetConfig);
+    });
+}
+
 } // namespace
 
 int main() {
@@ -1534,6 +1660,7 @@ int main() {
     testVQuickPhraseTrigger(&instance);
     testDiagnosticLogging(&instance);
     testDeferredLearningAndPlaceholderGuard(&instance);
+    testShuangpinTypoCorrection(&instance);
     testPunctuation(&instance);
     instance.exec();
     endTestEvent.reset();

@@ -327,6 +327,26 @@ void SpellCandidateWord::select(InputContext *inputContext) const {
     engine_->updateUI(inputContext);
 }
 
+ShuangpinCorrectionCandidateWord::ShuangpinCorrectionCandidateWord(
+    PinyinEngine *engine, std::string word, std::string encodedPinyin,
+    size_t selectLength, CandidateOrder order)
+    : PinyinAbstractCandidateWord(selectLength, order), engine_(engine),
+      word_(std::move(word)), encodedPinyin_(std::move(encodedPinyin)) {
+    setText(Text(word_));
+}
+
+void ShuangpinCorrectionCandidateWord::select(
+    InputContext *inputContext) const {
+    engine_->recordDiagnosticCandidateSelect(inputContext, *this);
+    engine_->penalizeEnglishPreference(inputContext, selectLength_);
+    auto *state = inputContext->propertyFor(&engine_->factory());
+    auto &context = state->context();
+    auto segmentLength = context.size() - context.selectedLength();
+    segmentLength = std::min(segmentLength, selectLength_);
+    context.selectCustom(segmentLength, word_, encodedPinyin_);
+    engine_->updateUI(inputContext);
+}
+
 EnglishExpansionCandidateWord::EnglishExpansionCandidateWord(
     PinyinEngine *engine, std::string word, std::string label,
     size_t selectLength, bool fromPhrase)

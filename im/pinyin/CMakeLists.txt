@@ -6,6 +6,7 @@ set(PINYIN_SOURCES
     englishexpansion.cpp
     englishpreference.cpp
     englishtranslation.cpp
+    shuangpintypo.cpp
     symboldictionary.cpp
     workerthread.cpp
     pinyincandidate.cpp

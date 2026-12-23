@@ -16,6 +16,8 @@
 1000 programming
 1000 python
 900 resistant
+1000 rung
+1000 sochi
 1000 soon
 1000 the
 1000 tmux
