@@ -604,62 +604,113 @@ def analyze(events: list[dict[str, Any]], top_n: int, replay_n: int = 10) -> dic
             }
         )
 
-    # Adjacent-commit self-correction (no-backspace send-and-retype)
+    # Adjacent / near-adjacent commit self-correction (no-backspace send-and-retype)
+    # Checks lag 1..3 within <=15s in the same app so 2-word sends like
+    # "缺粮" + "记录" -> "全量" + "记录" (lag 2) are also caught.
     send_retypes: list[dict[str, Any]] = []
     send_retype_subtypes: Counter[str] = Counter()
-    for prev_c, curr_c in zip(commits, commits[1:]):
-        prev_id = prev_c.get("id")
-        curr_id = curr_c.get("id")
+    matched_send_retype_old: set[int] = set()
+    for curr_idx in range(1, len(commits)):
+        curr_c = commits[curr_idx]
         if curr_c.get("retype_of") is not None:
             continue
-        if isinstance(prev_id, int) and prev_id in retype_by_target:
-            continue
-        if str(prev_c.get("app", "")) != str(curr_c.get("app", "")):
-            continue
-        prev_ts = prev_c.get("ts_ms")
         curr_ts = curr_c.get("ts_ms")
-        if not (isinstance(prev_ts, int) and isinstance(curr_ts, int)):
+        if not isinstance(curr_ts, int):
             continue
-        delta_ms = curr_ts - prev_ts
-        if delta_ms < 0 or delta_ms > 15000:
-            continue
-
-        old_text = str(prev_c.get("text", ""))
+        curr_app = str(curr_c.get("app", ""))
         new_text = str(curr_c.get("text", ""))
-        if not old_text or not new_text or old_text == new_text:
+        if not new_text:
             continue
-        old_len = int(prev_c.get("len", len(old_text)))
         new_len = int(curr_c.get("len", len(new_text)))
-        if old_len < 2 or new_len < 2 or abs(old_len - new_len) > 1:
+        if new_len < 2:
             continue
-
-        old_raw = str(prev_c.get("raw", ""))
         new_raw = str(curr_c.get("raw", ""))
-        redacted = (
-            is_redacted_token(old_raw)
-            or is_redacted_token(new_raw)
-            or is_redacted_token(old_text)
-            or is_redacted_token(new_text)
-        )
-        raw_dist: int | None = None
-        norm_dist = 1.0
-        char_overlap = 0.0
-        if redacted:
-            if not (old_raw and old_raw == new_raw):
-                continue
-            raw_dist = 0
-            norm_dist = 0.0
-        else:
-            if old_raw and new_raw:
-                raw_dist = osa_distance(old_raw, new_raw)
-                norm_dist = raw_dist / max(len(old_raw), len(new_raw), 1)
-            shared_chars = sum((Counter(old_text) & Counter(new_text)).values())
-            char_overlap = shared_chars / max(len(old_text), len(new_text), 1)
-            if not (
-                (raw_dist is not None and (raw_dist <= 2 or norm_dist <= 0.35))
-                or char_overlap >= 0.5
+
+        best_match: dict[str, Any] | None = None
+        for gap in range(1, min(4, curr_idx + 1)):
+            prev_c = commits[curr_idx - gap]
+            prev_id = prev_c.get("id")
+            if isinstance(prev_id, int) and (
+                prev_id in retype_by_target or prev_id in matched_send_retype_old
             ):
                 continue
+            if str(prev_c.get("app", "")) != curr_app:
+                continue
+            prev_ts = prev_c.get("ts_ms")
+            if not isinstance(prev_ts, int):
+                continue
+            delta_ms = curr_ts - prev_ts
+            if delta_ms < 0 or delta_ms > 15000:
+                continue
+
+            old_text = str(prev_c.get("text", ""))
+            if not old_text or old_text == new_text:
+                continue
+            old_len = int(prev_c.get("len", len(old_text)))
+            if old_len < 2 or abs(old_len - new_len) > 1:
+                continue
+
+            old_raw = str(prev_c.get("raw", ""))
+            redacted = (
+                is_redacted_token(old_raw)
+                or is_redacted_token(new_raw)
+                or is_redacted_token(old_text)
+                or is_redacted_token(new_text)
+            )
+            raw_dist: int | None = None
+            norm_dist = 1.0
+            char_overlap = 0.0
+            if redacted:
+                if not (old_raw and old_raw == new_raw):
+                    continue
+                raw_dist = 0
+                norm_dist = 0.0
+            else:
+                if old_raw and new_raw:
+                    raw_dist = osa_distance(old_raw, new_raw)
+                    norm_dist = raw_dist / max(len(old_raw), len(new_raw), 1)
+                shared_chars = sum((Counter(old_text) & Counter(new_text)).values())
+                char_overlap = shared_chars / max(len(old_text), len(new_text), 1)
+                if gap == 1:
+                    matched = (
+                        raw_dist is not None
+                        and (raw_dist <= 2 or norm_dist <= 0.35)
+                    ) or char_overlap >= 0.5
+                else:
+                    # For non-adjacent lag 2..3 (e.g. "缺粮"+"记录" -> "全量"+"记录"),
+                    # require tight raw similarity to avoid false positives.
+                    matched = raw_dist is not None and (
+                        raw_dist <= 1 or (raw_dist <= 2 and norm_dist <= 0.35)
+                    )
+                if not matched:
+                    continue
+
+            best_match = {
+                "prev_c": prev_c,
+                "prev_id": prev_id,
+                "delta_ms": delta_ms,
+                "old_raw": old_raw,
+                "old_text": old_text,
+                "raw_dist": raw_dist,
+                "norm_dist": norm_dist,
+                "char_overlap": char_overlap,
+            }
+            break
+
+        if best_match is None:
+            continue
+
+        prev_c = best_match["prev_c"]
+        prev_id = best_match["prev_id"]
+        curr_id = curr_c.get("id")
+        if isinstance(prev_id, int):
+            matched_send_retype_old.add(prev_id)
+        old_raw = best_match["old_raw"]
+        old_text = best_match["old_text"]
+        raw_dist = best_match["raw_dist"]
+        norm_dist = best_match["norm_dist"]
+        char_overlap = best_match["char_overlap"]
+        delta_ms = best_match["delta_ms"]
 
         old_type = str(prev_c.get("type", ""))
         new_type = str(curr_c.get("type", ""))
@@ -701,7 +752,7 @@ def analyze(events: list[dict[str, Any]], top_n: int, replay_n: int = 10) -> dic
                 "raw_dist": raw_dist,
                 "char_overlap": round(char_overlap, 2),
                 "pair": pair or "",
-                "app": str(prev_c.get("app", "")),
+                "app": curr_app,
             }
         )
 
