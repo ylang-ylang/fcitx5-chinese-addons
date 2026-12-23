@@ -14,7 +14,7 @@ After the first run, use `~/.local/bin/fcitx5-ime-ctl`:
 
 ```bash
 fcitx5-ime-ctl status             # Installed commit, libpinyin.so, fcitx5 state, config & log size
-fcitx5-ime-ctl analyze            # Run offline accuracy & friction report on local log
+fcitx5-ime-ctl log-path           # Print local diagnostic.jsonl path
 fcitx5-ime-ctl diag on            # Enable logging and reload running fcitx5 immediately
 fcitx5-ime-ctl diag off           # Disable logging and reload running fcitx5 immediately
 fcitx5-ime-ctl update             # Pull latest fork commit, rebuild, install & restart fcitx5
@@ -68,22 +68,8 @@ Reload configuration (e.g. `fcitx5-remote -r`).
 | `abort` | Non-empty composition cancelled via Escape / Clear | `app`, `shuangpin`, `raw`, `seg`, `page_turns`, `preedit_bs`, `preedit_unselect`, `preedit_edits`, `segs`, `top_k`, `keys`, `snapshots` |
 | `forget` | `forgetCandidate` invoked | `raw`, `text`, `rank`, `app` |
 
-## Run Offline Analysis
+## Scope Boundary: Raw On-Device Logging Only
 
-Use `fcitx5-ime-ctl analyze` (or run `./tools/analyze-diagnostic-log.py` directly; pure Python 3 stdlib):
+This repository and installed package are strictly responsible for pure on-device raw diagnostic log collection (`diagnostic.jsonl`, plus optional `diagnostic.jsonl.1` rotation) and runtime lifecycle/toggle operations (`update`, `diag on|off|status`, `log-path`, `restart`, `status`).
 
-```bash
-fcitx5-ime-ctl analyze
-```
-
-Common options:
-
-```bash
-# Analyze a specific log file (also reads <path>.1 automatically unless --no-rotated is passed)
-fcitx5-ime-ctl analyze --log ~/.local/share/fcitx5/pinyin/diagnostic.jsonl --top 25 --replay 15
-
-# Emit structured JSON instead of Markdown
-fcitx5-ime-ctl analyze --json
-```
-
-The report summarizes active config & dictionaries, headline KPIs (Top-1, Page-1, digit-select, paged, multi-segment, preedit-BS, post-commit correction, abort, per-app breakdown), high-frequency friction words with top rank-0 spoilers, post-commit backspace attribution (Confirmed IME Error vs. Send-and-Retype no-BS correction vs. User Pinyin Typo vs. excluded Semantic Rewrite), preedit correction hotspots, concrete failure cases, keystroke-to-output error replays (`--replay`), and data-backed tuning hints.
+Offline data filtering, cleaning, candidate placeholder normalization, and accuracy analysis scripts are **not** included in this repository or installed into the IME package; they are maintained independently in external tooling that consumes the JSONL schema above (`fcitx5-ime-ctl log-path` prints the local log file location).

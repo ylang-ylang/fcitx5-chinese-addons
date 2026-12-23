@@ -8,7 +8,7 @@
 # After the first run, use the installed CLI helper:
 #   fcitx5-ime-ctl update [--diag-on|--diag-off]
 #   fcitx5-ime-ctl diag on|off|status
-#   fcitx5-ime-ctl analyze [analyzer args...]
+#   fcitx5-ime-ctl log-path
 #   fcitx5-ime-ctl restart
 #   fcitx5-ime-ctl status
 
@@ -26,17 +26,12 @@ CACHE_DIR="$STATE_DIR/cache"
 BIN_DIR="${FCITX5_FORK_BIN_DIR:-$HOME/.local/bin}"
 CTL_LINK="$BIN_DIR/fcitx5-ime-ctl"
 CTL_TARGET="$STATE_DIR/fcitx5-ime-ctl"
-ANALYZER_TARGET="$STATE_DIR/analyze-diagnostic-log.py"
 
 PINYIN_CONF="$XDG_CONFIG_HOME/fcitx5/conf/pinyin.conf"
 DIAG_LOG="$XDG_DATA_HOME/fcitx5/pinyin/diagnostic.jsonl"
 
 SCRIPT_SOURCE="${BASH_SOURCE[0]:-$0}"
 SCRIPT_NAME="$(basename -- "$SCRIPT_SOURCE" 2>/dev/null || printf '%s' "$0")"
-SCRIPT_DIR=""
-if [ -f "$SCRIPT_SOURCE" ]; then
-    SCRIPT_DIR="$(cd -- "$(dirname -- "$SCRIPT_SOURCE")" && pwd -P)"
-fi
 
 # Colors (disabled when stdout is not a tty or NO_COLOR is set)
 if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
@@ -90,7 +85,7 @@ Usage:
 Commands:
   update [options]          Fetch latest fork commit, build, install, restart fcitx5
   diag <on|off|status>      Toggle or inspect DiagnosticLogEnabled in pinyin.conf
-  analyze [args...]         Run analyze-diagnostic-log.py on local diagnostic.jsonl
+  log-path                  Print the local diagnostic.jsonl path
   restart                   Cleanly restart running fcitx5 (systemd user or fcitx5 -r -d)
   status                    Show installed commit, libpinyin.so, fcitx5, config & log status
   help                      Show this help
@@ -358,13 +353,12 @@ human_size() {
 }
 
 # ---------------------------------------------------------------------------
-# Helper CLI & Analyzer installation
+# Helper CLI installation
 # ---------------------------------------------------------------------------
 
 install_helper_cli() {
     local src_repo="$1"
     local src_ctl="$src_repo/tools/update-ime.sh"
-    local src_analyzer="$src_repo/tools/analyze-diagnostic-log.py"
     local tmp
 
     mkdir -p "$STATE_DIR" "$BIN_DIR"
@@ -375,13 +369,6 @@ install_helper_cli() {
         chmod 0755 "$tmp"
         mv -f "$tmp" "$CTL_TARGET"
         ln -sfn "$CTL_TARGET" "$CTL_LINK"
-    fi
-
-    if [ -f "$src_analyzer" ]; then
-        tmp="$(mktemp "$STATE_DIR/.analyze-diagnostic-log.py.XXXXXX")"
-        cp "$src_analyzer" "$tmp"
-        chmod 0755 "$tmp"
-        mv -f "$tmp" "$ANALYZER_TARGET"
     fi
 }
 
@@ -1262,20 +1249,8 @@ cmd_diag() {
     esac
 }
 
-cmd_analyze() {
-    local analyzer=""
-    if [ -f "$ANALYZER_TARGET" ]; then
-        analyzer="$ANALYZER_TARGET"
-    elif [ -f "$REPO_DIR/tools/analyze-diagnostic-log.py" ]; then
-        analyzer="$REPO_DIR/tools/analyze-diagnostic-log.py"
-    elif [ -n "$SCRIPT_DIR" ] && [ -f "$SCRIPT_DIR/analyze-diagnostic-log.py" ]; then
-        analyzer="$SCRIPT_DIR/analyze-diagnostic-log.py"
-    else
-        die "analyze-diagnostic-log.py not found. Run 'fcitx5-ime-ctl update' first."
-    fi
-
-    command -v python3 >/dev/null 2>&1 || die "python3 is required to run analyze-diagnostic-log.py."
-    exec python3 "$analyzer" "$@"
+cmd_log_path() {
+    printf '%s\n' "$DIAG_LOG"
 }
 
 cmd_status() {
@@ -1477,8 +1452,8 @@ cmd_update() {
     printf '\n'
     printf '%sQuick commands:%s\n' "$C_BOLD" "$C_RESET"
     printf '  fcitx5-ime-ctl status             # Check version, running state & log size\n'
-    printf '  fcitx5-ime-ctl analyze            # Summarize accuracy & friction from local log\n'
     printf '  fcitx5-ime-ctl diag on|off        # Toggle diagnostic logging immediately\n'
+    printf '  fcitx5-ime-ctl log-path           # Print local diagnostic.jsonl path\n'
     printf '  fcitx5-ime-ctl update             # Pull latest fork commit, rebuild & restart\n'
 }
 
@@ -1495,7 +1470,7 @@ main() {
         fi
     else
         case "$1" in
-            update|diag|analyze|restart|status|help)
+            update|diag|log-path|restart|status|help)
                 subcmd="$1"
                 shift
                 ;;
@@ -1514,12 +1489,12 @@ main() {
     fi
 
     case "$subcmd" in
-        update)  cmd_update "$@" ;;
-        diag)    cmd_diag "$@" ;;
-        analyze) cmd_analyze "$@" ;;
-        restart) restart_fcitx5 ;;
-        status)  cmd_status ;;
-        help)    usage ;;
+        update)   cmd_update "$@" ;;
+        diag)     cmd_diag "$@" ;;
+        log-path) cmd_log_path "$@" ;;
+        restart)  restart_fcitx5 ;;
+        status)   cmd_status ;;
+        help)     usage ;;
     esac
 }
 
