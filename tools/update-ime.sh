@@ -776,10 +776,33 @@ detect_arch_gui_flags() {
     fi
 }
 
+clean_build_path() {
+    local old_path="${1:-${PATH:-}}"
+    local new_path="" entry
+    local -a entries=()
+
+    if [ -n "$old_path" ]; then
+        IFS=':' read -ra entries <<< "$old_path"
+        for entry in "${entries[@]}"; do
+            [ -n "$entry" ] || continue
+            case "$entry" in
+                /home/linuxbrew/.linuxbrew|/home/linuxbrew/.linuxbrew/*|*/.linuxbrew|*/.linuxbrew/*)
+                    continue
+                    ;;
+            esac
+            new_path="${new_path:+$new_path:}$entry"
+        done
+    fi
+
+    printf '%s\n' "${new_path:-/usr/local/bin:/usr/bin:/bin}"
+}
+
 install_arch() {
     local src_dir="$1"
     local gui_mode="$2"
     local run_tests="$3"
+    local PATH
+    PATH="$(clean_build_path)"
 
     if [ "$(id -u)" -eq 0 ]; then
         die "Arch makepkg cannot run as root. Run as your regular user (with sudo), or pass --method cmake."
@@ -856,7 +879,11 @@ source=()
 _src_dir=$(printf '%q' "$src_dir")
 _cache_dir=$(printf '%q' "$CACHE_DIR")
 
+$(declare -f clean_build_path)
+
 prepare() {
+  local PATH
+  PATH="\$(clean_build_path)"
   local req_fcitx inst_fcitx cmp_lt cmp_ge opt_h f
   req_fcitx="\$(sed -n 's/^[[:space:]]*set(REQUIRED_FCITX_VERSION[[:space:]]\\+\\([0-9.]\\+\\)).*/\\1/p' "\$_src_dir/CMakeLists.txt" | head -n 1)"
   inst_fcitx="\$(pkg-config --modversion Fcitx5Core 2>/dev/null || sed -n 's/^[[:space:]]*set(PACKAGE_VERSION[[:space:]]\\+"\\([^"]\\+\\)".*/\\1/p' /usr/lib/cmake/Fcitx5Core/Fcitx5CoreConfigVersion.cmake 2>/dev/null | head -n 1)"
@@ -929,6 +956,8 @@ COMPAT_HDR
 }
 
 build() {
+  local PATH
+  PATH="\$(clean_build_path)"
   local _build_src="\$_src_dir"
   if [ -d "\$srcdir/src-compat" ]; then
     _build_src="\$srcdir/src-compat"
@@ -940,7 +969,13 @@ build() {
     fi
   done
 
+  local _pkg_config_args=()
+  if [ -x /usr/bin/pkg-config ]; then
+    _pkg_config_args+=(-DPKG_CONFIG_EXECUTABLE=/usr/bin/pkg-config)
+  fi
+
   cmake -B "\$srcdir/build" -S "\$_build_src" -GNinja \\
+    \${_pkg_config_args[@]+"\"\${_pkg_config_args[@]}\""} \\
     -DCMAKE_BUILD_TYPE=RelWithDebInfo \\
     -DCMAKE_INSTALL_PREFIX=/usr \\
     -DCMAKE_INSTALL_LIBDIR=/usr/lib \\
@@ -1072,6 +1107,8 @@ install_cmake() {
     local run_tests="$3"
     local user_prefix="$4"
     local user_libdir="$5"
+    local PATH
+    PATH="$(clean_build_path)"
 
     check_cmake_prereqs
     inspect_build_deps "$src_dir"
@@ -1116,8 +1153,13 @@ install_cmake() {
         gen_args=(-GNinja)
     fi
 
+    local pkg_config_args=()
+    if [ -x /usr/bin/pkg-config ]; then
+        pkg_config_args=(-DPKG_CONFIG_EXECUTABLE=/usr/bin/pkg-config)
+    fi
+
     info "Configuring CMake (prefix=$CMAKE_PREFIX, libdir=$CMAKE_LIBDIR, GUI=$enable_gui, Browser=$enable_browser, Tests=$cmake_test_flag)..."
-    if ! cmake -B "$build_dir" -S "$build_src_dir" "${gen_args[@]}" \
+    if ! cmake -B "$build_dir" -S "$build_src_dir" ${gen_args[@]+"${gen_args[@]}"} ${pkg_config_args[@]+"${pkg_config_args[@]}"} \
         -DCMAKE_BUILD_TYPE=RelWithDebInfo \
         -DCMAKE_INSTALL_PREFIX="$CMAKE_PREFIX" \
         -DCMAKE_INSTALL_LIBDIR="$CMAKE_LIBDIR" \
