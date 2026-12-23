@@ -206,11 +206,89 @@ std::string AccuracyLogger::redactString(std::string_view input) {
     return std::format("#{:016x}:{}", hash, len);
 }
 
+std::string AccuracyLogger::redactKeyString(std::string_view key) {
+    if (key.empty()) {
+        return {};
+    }
+    std::string_view remaining = key;
+    std::string nonShiftMods;
+    while (true) {
+        if (remaining.starts_with("Control+")) {
+            nonShiftMods.append("Control+");
+            remaining.remove_prefix(8);
+        } else if (remaining.starts_with("Alt+")) {
+            nonShiftMods.append("Alt+");
+            remaining.remove_prefix(4);
+        } else if (remaining.starts_with("Super+")) {
+            nonShiftMods.append("Super+");
+            remaining.remove_prefix(6);
+        } else if (remaining.starts_with("Hyper+")) {
+            nonShiftMods.append("Hyper+");
+            remaining.remove_prefix(6);
+        } else if (remaining.starts_with("Meta+")) {
+            nonShiftMods.append("Meta+");
+            remaining.remove_prefix(5);
+        } else if (remaining.starts_with("Shift+")) {
+            remaining.remove_prefix(6);
+        } else {
+            break;
+        }
+    }
+
+    auto isPreservedBase = [](std::string_view base) {
+        if (base.size() == 1 && base[0] >= '0' && base[0] <= '9') {
+            return true;
+        }
+        if (base.size() == 4 && base.starts_with("KP_") && base[3] >= '0' &&
+            base[3] <= '9') {
+            return true;
+        }
+        if (base.size() >= 2 && base.size() <= 3 && base[0] == 'F' &&
+            base[1] >= '1' && base[1] <= '9' &&
+            (base.size() == 2 || (base[2] >= '0' && base[2] <= '9'))) {
+            return true;
+        }
+        static constexpr std::string_view kPreserved[] = {
+            "BackSpace",    "Delete",    "KP_Delete", "Return",
+            "KP_Enter",     "Escape",    "space",     "Tab",
+            "ISO_Left_Tab", "Left",      "Right",     "Up",
+            "Down",         "Home",      "End",       "Page_Up",
+            "Page_Down",    "KP_Left",   "KP_Right",  "KP_Up",
+            "KP_Down",      "KP_Home",   "KP_End",    "KP_Page_Up",
+            "KP_Page_Down", "minus",     "equal",     "KP_Subtract",
+            "KP_Add",       "comma",     "period",    "bracketleft",
+            "bracketright", "semicolon", "grave",
+        };
+        for (const auto item : kPreserved) {
+            if (base == item) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    if (isPreservedBase(remaining)) {
+        return std::string(key);
+    }
+    if (!nonShiftMods.empty()) {
+        nonShiftMods.append("<ch>");
+        return nonShiftMods;
+    }
+    return "<ch>";
+}
+
 std::string AccuracyLogger::maybeRedact(std::string_view input) const {
     if (redactText_) {
         return redactString(input);
     }
     return std::string(input);
+}
+
+std::string AccuracyLogger::maybeRedactKey(std::string_view key) const {
+    if (redactText_) {
+        return redactKeyString(key);
+    }
+    return std::string(key);
 }
 
 void AccuracyLogger::appendJsonString(std::string &out,
@@ -221,10 +299,10 @@ void AccuracyLogger::appendJsonString(std::string &out,
 }
 
 void AccuracyLogger::appendTopK(
-    std::string &out,
-    const std::vector<DiagnosticCandidateSnapshot> &topK) const {
+    std::string &out, const std::vector<DiagnosticCandidateSnapshot> &topK,
+    size_t maxItems) const {
     out.push_back('[');
-    const size_t count = std::min(topK.size(), MaxTopK);
+    const size_t count = std::min(topK.size(), maxItems);
     for (size_t i = 0; i < count; ++i) {
         if (i > 0) {
             out.push_back(',');
@@ -281,6 +359,73 @@ void AccuracyLogger::appendPreeditEdits(
         appendJsonString(out, maybeRedact(edits[i].before));
         out.append(",\"after\":");
         appendJsonString(out, maybeRedact(edits[i].after));
+        out.push_back('}');
+    }
+    out.push_back(']');
+}
+
+void AccuracyLogger::appendKeys(
+    std::string &out, const std::vector<DiagnosticKeyEvent> &keys) const {
+    out.push_back('[');
+    const size_t count = std::min(keys.size(), MaxKeys);
+    for (size_t i = 0; i < count; ++i) {
+        if (i > 0) {
+            out.push_back(',');
+        }
+        const auto &item = keys[i];
+        out.append(std::format("{{\"dt\":{},\"k\":", item.dtMs));
+        appendJsonString(out, maybeRedactKey(item.key));
+        if (item.py.has_value()) {
+            out.append(",\"py\":");
+            appendJsonString(out, maybeRedact(*item.py));
+        }
+        if (item.cur.has_value()) {
+            out.append(std::format(",\"cur\":{}", *item.cur));
+        }
+        if (item.pg.has_value()) {
+            out.append(std::format(",\"pg\":{}", *item.pg));
+        }
+        if (!item.act.empty()) {
+            out.append(",\"act\":");
+            appendJsonString(out, item.act);
+        }
+        out.push_back('}');
+    }
+    out.push_back(']');
+}
+
+void AccuracyLogger::appendSnapshots(
+    std::string &out,
+    const std::vector<DiagnosticIntermediateSnapshot> &snapshots) const {
+    out.push_back('[');
+    const size_t count = std::min(snapshots.size(), MaxSnapshots);
+    for (size_t i = 0; i < count; ++i) {
+        if (i > 0) {
+            out.push_back(',');
+        }
+        const auto &snap = snapshots[i];
+        out.append(std::format("{{\"dt\":{},\"reason\":", snap.dtMs));
+        appendJsonString(out, snap.reason);
+        out.append(",\"py\":");
+        appendJsonString(out, maybeRedact(snap.py));
+        out.append(std::format(",\"pg\":{},\"top_k\":", snap.pg));
+        appendTopK(out, snap.topK, MaxSnapshotTopK);
+        out.push_back('}');
+    }
+    out.push_back(']');
+}
+
+void AccuracyLogger::appendPostKeys(
+    std::string &out, const std::vector<DiagnosticPostKeyEvent> &keys) const {
+    out.push_back('[');
+    const size_t count = std::min(keys.size(), MaxPostKeys);
+    for (size_t i = 0; i < count; ++i) {
+        if (i > 0) {
+            out.push_back(',');
+        }
+        const auto &item = keys[i];
+        out.append(std::format("{{\"dt\":{},\"k\":", item.dtMs));
+        appendJsonString(out, maybeRedactKey(item.key));
         out.push_back('}');
     }
     out.push_back(']');
@@ -464,6 +609,17 @@ uint64_t AccuracyLogger::logCommit(const DiagnosticCommitEvent &event) {
     out.append(std::format(",\"learned\":{},\"top_k\":",
                            event.learned ? "true" : "false"));
     appendTopK(out, event.topK);
+    if (!event.keys.empty()) {
+        out.append(",\"keys\":");
+        appendKeys(out, event.keys);
+    }
+    if (event.keysTruncated) {
+        out.append(",\"keys_truncated\":true");
+    }
+    if (!event.snapshots.empty()) {
+        out.append(",\"snapshots\":");
+        appendSnapshots(out, event.snapshots);
+    }
     if (event.retypeOf.has_value()) {
         out.append(std::format(",\"retype_of\":{}", *event.retypeOf));
     }
@@ -477,7 +633,7 @@ void AccuracyLogger::logPostBs(const DiagnosticPostBsEvent &event) {
         return;
     }
     std::string out;
-    out.reserve(384);
+    out.reserve(512);
     out.append(std::format("{{\"ts_ms\":{},\"ev\":\"post_bs\",\"commit_id\":{},"
                            "\"recent_commits\":[",
                            nowMs(), event.commitId));
@@ -493,12 +649,20 @@ void AccuracyLogger::logPostBs(const DiagnosticPostBsEvent &event) {
         out.append(std::format(",\"len\":{}}}", rc.len));
     }
     out.append(std::format(
-        "],\"bs_count\":{},\"ctrl_bs_count\":{},\"first_bs_ms\":{},"
-        "\"span_ms\":{},\"closed_by\":",
-        event.bsCount, event.ctrlBsCount, event.firstBsMs, event.spanMs));
+        "],\"bs_count\":{},\"ctrl_bs_count\":{},\"del_count\":{},"
+        "\"arrow_moves\":{},\"first_bs_ms\":{},\"span_ms\":{},\"closed_by\":",
+        event.bsCount, event.ctrlBsCount, event.delCount, event.arrowMoves,
+        event.firstBsMs, event.spanMs));
     appendJsonString(out, event.closedBy);
     out.append(",\"app\":");
     appendJsonString(out, event.app);
+    if (!event.postKeys.empty()) {
+        out.append(",\"post_keys\":");
+        appendPostKeys(out, event.postKeys);
+    }
+    if (event.postKeysTruncated) {
+        out.append(",\"post_keys_truncated\":true");
+    }
     out.append("}\n");
     writeLine(out);
 }
@@ -508,7 +672,7 @@ void AccuracyLogger::logAbort(const DiagnosticAbortEvent &event) {
         return;
     }
     std::string out;
-    out.reserve(384);
+    out.reserve(512);
     out.append(
         std::format("{{\"ts_ms\":{},\"ev\":\"abort\",\"app\":", nowMs()));
     appendJsonString(out, event.app);
@@ -530,6 +694,17 @@ void AccuracyLogger::logAbort(const DiagnosticAbortEvent &event) {
     }
     out.append(",\"top_k\":");
     appendTopK(out, event.topK);
+    if (!event.keys.empty()) {
+        out.append(",\"keys\":");
+        appendKeys(out, event.keys);
+    }
+    if (event.keysTruncated) {
+        out.append(",\"keys_truncated\":true");
+    }
+    if (!event.snapshots.empty()) {
+        out.append(",\"snapshots\":");
+        appendSnapshots(out, event.snapshots);
+    }
     out.append("}\n");
     writeLine(out);
 }

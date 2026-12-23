@@ -165,17 +165,36 @@ void testRedactionMode(const std::filesystem::path &baseDir) {
     commit.preeditBs = 1;
     commit.preeditEdits.push_back({"mimicx", "mimici"});
     commit.topK.push_back({"秘密词", "pinyin", -8.5F, false});
+    commit.keys.push_back(
+        {0, "m", std::string("m"), std::nullopt, std::nullopt, ""});
+    commit.keys.push_back(
+        {45, "A", std::string("mA"), std::nullopt, std::nullopt, ""});
+    commit.keys.push_back(
+        {90, "BackSpace", std::string("m"), std::nullopt, std::nullopt, "bs"});
+    commit.keys.push_back({130, "Control+BackSpace", std::nullopt, std::nullopt,
+                           std::nullopt, "bs"});
+    commit.keys.push_back(
+        {170, "Page_Down", std::nullopt, std::nullopt, 1, "page"});
+    commit.keys.push_back({210, "Left", std::nullopt, size_t{1}, 1, ""});
+    commit.keys.push_back({260, "2", std::nullopt, std::nullopt, 1, "select"});
+    commit.snapshots.push_back(
+        {90, "before_bs", "mimicx", 0, {{"秘密词", "pinyin", -8.5F, false}}});
     const auto id = logger.logCommit(commit);
     FCITX_ASSERT(id == 1);
 
     DiagnosticPostBsEvent postBs;
     postBs.commitId = id;
     postBs.recentCommits.push_back({id, "mimici", "秘密词", 3, 1000});
-    postBs.bsCount = 3;
+    postBs.bsCount = 2;
+    postBs.delCount = 1;
+    postBs.arrowMoves = 1;
     postBs.firstBsMs = 450;
     postBs.spanMs = 200;
     postBs.closedBy = "retype";
     postBs.app = "firefox";
+    postBs.postKeys.push_back({300, "Left"});
+    postBs.postKeys.push_back({450, "BackSpace"});
+    postBs.postKeys.push_back({500, "Delete"});
     logger.logPostBs(postBs);
 
     const auto lines = readLines(logPath);
@@ -189,8 +208,91 @@ void testRedactionMode(const std::filesystem::path &baseDir) {
     FCITX_ASSERT(lines[0].find("\"rank\":2") != std::string::npos);
     FCITX_ASSERT(lines[0].find("\"page_turns\":1") != std::string::npos);
     FCITX_ASSERT(lines[0].find("\"app\":\"firefox\"") != std::string::npos);
-    FCITX_ASSERT(lines[1].find("\"bs_count\":3") != std::string::npos);
+    FCITX_ASSERT(lines[0].find("\"k\":\"<ch>\"") != std::string::npos);
+    FCITX_ASSERT(lines[0].find("\"k\":\"m\"") == std::string::npos);
+    FCITX_ASSERT(lines[0].find("\"k\":\"A\"") == std::string::npos);
+    FCITX_ASSERT(lines[0].find("\"k\":\"BackSpace\"") != std::string::npos);
+    FCITX_ASSERT(lines[0].find("\"k\":\"Control+BackSpace\"") !=
+                 std::string::npos);
+    FCITX_ASSERT(lines[0].find("\"k\":\"Page_Down\"") != std::string::npos);
+    FCITX_ASSERT(lines[0].find("\"k\":\"Left\"") != std::string::npos);
+    FCITX_ASSERT(lines[0].find("\"cur\":1") != std::string::npos);
+    FCITX_ASSERT(lines[0].find("\"k\":\"2\"") != std::string::npos);
+    FCITX_ASSERT(lines[0].find("\"reason\":\"before_bs\"") !=
+                 std::string::npos);
+    FCITX_ASSERT(lines[1].find("\"bs_count\":2") != std::string::npos);
+    FCITX_ASSERT(lines[1].find("\"del_count\":1") != std::string::npos);
+    FCITX_ASSERT(lines[1].find("\"arrow_moves\":1") != std::string::npos);
+    FCITX_ASSERT(lines[1].find("\"post_keys\":[") != std::string::npos);
+    FCITX_ASSERT(lines[1].find("\"k\":\"Left\"") != std::string::npos);
+    FCITX_ASSERT(lines[1].find("\"k\":\"Delete\"") != std::string::npos);
     FCITX_ASSERT(lines[1].find(expectedHash) != std::string::npos);
+
+    // Direct redactKeyString unit checks.
+    FCITX_ASSERT(AccuracyLogger::redactKeyString("w") == "<ch>");
+    FCITX_ASSERT(AccuracyLogger::redactKeyString("Shift+A") == "<ch>");
+    FCITX_ASSERT(AccuracyLogger::redactKeyString("apostrophe") == "<ch>");
+    FCITX_ASSERT(AccuracyLogger::redactKeyString("Control+a") ==
+                 "Control+<ch>");
+    FCITX_ASSERT(AccuracyLogger::redactKeyString("Control+BackSpace") ==
+                 "Control+BackSpace");
+    FCITX_ASSERT(AccuracyLogger::redactKeyString("Control+Left") ==
+                 "Control+Left");
+    FCITX_ASSERT(AccuracyLogger::redactKeyString("Control+Delete") ==
+                 "Control+Delete");
+    FCITX_ASSERT(AccuracyLogger::redactKeyString("Page_Down") == "Page_Down");
+    FCITX_ASSERT(AccuracyLogger::redactKeyString("semicolon") == "semicolon");
+    FCITX_ASSERT(AccuracyLogger::redactKeyString("space") == "space");
+    FCITX_ASSERT(AccuracyLogger::redactKeyString("Return") == "Return");
+    FCITX_ASSERT(AccuracyLogger::redactKeyString("Escape") == "Escape");
+    FCITX_ASSERT(AccuracyLogger::redactKeyString("2") == "2");
+}
+
+void testKeyTraceAndSnapshots(const std::filesystem::path &baseDir) {
+    const auto logPath = baseDir / "trace" / "diagnostic.jsonl";
+    AccuracyLogger logger(logPath);
+    logger.configure(true, 65536, false);
+
+    DiagnosticCommitEvent commit;
+    commit.app = "editor";
+    commit.trigger = "digit";
+    commit.raw = "nihao";
+    commit.seg = "ni hao";
+    commit.text = "你好";
+    commit.len = 2;
+    commit.rank = 6;
+    commit.page = 1;
+    commit.pageIdx = 1;
+    commit.pageSize = 5;
+    commit.type = "pinyin";
+    commit.keys.push_back(
+        {0, "n", std::string("n"), std::nullopt, std::nullopt, ""});
+    commit.keys.push_back(
+        {50, "i", std::string("ni"), std::nullopt, std::nullopt, ""});
+    commit.keys.push_back(
+        {120, "Page_Down", std::nullopt, std::nullopt, 1, "page"});
+    commit.keys.push_back({200, "2", std::nullopt, std::nullopt, 1, "select"});
+    commit.keysTruncated = true;
+    commit.snapshots.push_back(
+        {120,
+         "after_page",
+         "ni",
+         1,
+         {{"拟", "pinyin", -4.1F, false}, {"泥", "pinyin", -4.8F, false}}});
+    logger.logCommit(commit);
+
+    const auto lines = readLines(logPath);
+    FCITX_ASSERT(lines.size() == 1);
+    FCITX_ASSERT(
+        lines[0].find("\"keys\":[{\"dt\":0,\"k\":\"n\",\"py\":\"n\"}") !=
+        std::string::npos);
+    FCITX_ASSERT(lines[0].find("\"pg\":1,\"act\":\"page\"") !=
+                 std::string::npos);
+    FCITX_ASSERT(lines[0].find("\"keys_truncated\":true") != std::string::npos);
+    FCITX_ASSERT(
+        lines[0].find("\"snapshots\":[{\"dt\":120,\"reason\":\"after_page\"") !=
+        std::string::npos);
+    FCITX_ASSERT(lines[0].find("\"t\":\"拟\"") != std::string::npos);
 }
 
 } // namespace
@@ -205,6 +307,7 @@ int main() {
     testDisabledWritesNothing(baseDir);
     testPermissionsAndRotation(baseDir);
     testRedactionMode(baseDir);
+    testKeyTraceAndSnapshots(baseDir);
 
     std::filesystem::remove_all(baseDir, ec);
     return 0;

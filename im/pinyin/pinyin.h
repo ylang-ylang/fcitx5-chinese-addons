@@ -485,6 +485,7 @@ public:
     std::string englishPhraseCurrent_;
 
     PinyinDiagnosticState diag_;
+    Key inFlightDiagKey_;
 };
 
 class PinyinEngine final : public InputMethodEngineV3,
@@ -656,9 +657,27 @@ private:
                   std::list<std::unique_ptr<TaskToken>> &taskTokens);
     void saveCustomPhrase();
 
+    enum class DiagnosticPostEditKind {
+        BackSpace,
+        CtrlBackSpace,
+        Delete,
+        CtrlDelete,
+        Arrow,
+    };
+    class DiagnosticKeyGuard;
+    friend class DiagnosticKeyGuard;
+
     bool isDiagnosticSensitive(InputContext *inputContext) const;
+    bool isDiagnosticCompositionActive(const PinyinState *state) const;
+    std::string currentDiagnosticPy(const PinyinState *state) const;
+    int currentDiagnosticPage(InputContext *inputContext) const;
     std::vector<DiagnosticCandidateSnapshot>
     snapshotDiagnosticTopK(InputContext *inputContext) const;
+    std::vector<DiagnosticCandidateSnapshot>
+    snapshotDiagnosticCurrentPage(InputContext *inputContext) const;
+    void recordDiagnosticSnapshot(InputContext *inputContext,
+                                  std::string_view reason) const;
+    void finalizeInFlightDiagnosticKey(InputContext *inputContext) const;
     DiagnosticSegmentRecord
     buildDiagnosticSegment(InputContext *inputContext,
                            const CandidateWord &candidate) const;
@@ -671,8 +690,8 @@ private:
     void closeDiagnosticPostBs(InputContext *inputContext,
                                std::string_view closedBy,
                                bool clearRecentCommits);
-    void handleDiagnosticEmptyBackspace(InputContext *inputContext,
-                                        bool isCtrl);
+    void handleDiagnosticPostEditKey(InputContext *inputContext, const Key &key,
+                                     DiagnosticPostEditKind kind);
 
     Instance *instance_;
     PinyinEngineConfig config_;

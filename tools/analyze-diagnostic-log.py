@@ -118,19 +118,153 @@ def load_events(log_path: Path, include_rotated: bool) -> tuple[list[dict[str, A
 
 
 def covers_recent_commits(
-    bs_count: int, ctrl_bs_count: int, recent_commits: list[dict[str, Any]]
+    bs_count: int,
+    ctrl_bs_count: int,
+    recent_commits: list[dict[str, Any]],
+    del_count: int = 0,
+    post_keys: list[dict[str, Any]] | None = None,
 ) -> tuple[bool, int]:
     total_len = sum(int(rc.get("len", 0)) for rc in recent_commits)
-    if ctrl_bs_count > 0:
+    has_ctrl_del = any(
+        isinstance(k, dict) and k.get("k") in ("Control+Delete", "Control+KP_Delete")
+        for k in (post_keys or [])
+    )
+    if ctrl_bs_count > 0 or has_ctrl_del:
         return True, total_len
-    if bs_count <= 0 or not recent_commits:
+    effective_dels = bs_count + del_count
+    if effective_dels <= 0 or not recent_commits:
         return False, total_len
     suffix_sum = 0
     for rc in reversed(recent_commits):
         suffix_sum += int(rc.get("len", 0))
-        if abs(bs_count - suffix_sum) <= 1:
+        if abs(effective_dels - suffix_sum) <= 1:
             return True, total_len
     return False, total_len
+
+
+def format_candidates_short(top_k: list[Any], limit: int = 5) -> str:
+    items: list[str] = []
+    for c in (top_k or [])[:limit]:
+        if isinstance(c, dict):
+            t = str(c.get("t", ""))
+            if t:
+                items.append(t)
+    return ", ".join(items)
+
+
+def format_keystroke_timeline(ev: dict[str, Any]) -> str:
+    """Format a commit or abort event as a readable keystroke-to-output trace."""
+    is_abort = ev.get("ev") == "abort"
+    text = "(aborted)" if is_abort else str(ev.get("text", ""))
+    raw = str(ev.get("raw", ""))
+    keys = ev.get("keys") or []
+    snapshots = ev.get("snapshots") or []
+
+    if not keys:
+        seg = str(ev.get("seg", ""))
+        top_str = format_candidates_short(ev.get("top_k") or [], limit=5)
+        meta_parts: list[str] = []
+        if seg and seg != raw:
+            meta_parts.append(f"seg='{seg}'")
+        if not is_abort:
+            trig = ev.get("trigger")
+            rank = ev.get("rank")
+            page = ev.get("page")
+            if trig:
+                meta_parts.append(f"trigger={trig}")
+            if isinstance(rank, int) and rank >= 0:
+                meta_parts.append(f"rank={rank}")
+            if isinstance(page, int) and page > 0:
+                meta_parts.append(f"p{page + 1}")
+        meta = f" ({', '.join(meta_parts)})" if meta_parts else ""
+        top_part = f" [top: {top_str}]" if top_str else ""
+        return f"raw='{raw}'{meta}{top_part} => {text}"
+
+    snap_idx = 0
+    steps: list[str] = []
+    for k_pos, item in enumerate(keys):
+        if not isinstance(item, dict):
+            continue
+        dt = int(item.get("dt", 0))
+        k = str(item.get("k", ""))
+        act = str(item.get("act", ""))
+        cur = item.get("cur")
+        pg = item.get("pg")
+        py = item.get("py")
+
+        step = f"{dt}ms '{k}'"
+        if isinstance(cur, int):
+            step += f"(cur={cur})"
+
+        attached_snap = False
+        if snap_idx < len(snapshots):
+            snap = snapshots[snap_idx]
+            if isinstance(snap, dict):
+                s_reason = str(snap.get("reason", ""))
+                s_dt = int(snap.get("dt", 0))
+                expected_act = {
+                    "before_bs": "bs",
+                    "before_unselect": "unselect",
+                    "after_page": "page",
+                }.get(s_reason)
+                matches_act = expected_act is not None and act == expected_act
+                has_future_match = expected_act is not None and any(
+                    isinstance(future, dict) and future.get("act") == expected_act
+                    for future in keys[k_pos + 1 :]
+                )
+                if matches_act or (not has_future_match and s_dt < dt):
+                    s_pg = int(snap.get("pg", 0))
+                    s_cands = format_candidates_short(snap.get("top_k") or [], limit=5)
+                    step += f" [{s_reason} p{s_pg + 1}: {s_cands}]"
+                    snap_idx += 1
+                    attached_snap = True
+
+        if not attached_snap and isinstance(pg, int) and pg > 0:
+            step += f"[p{pg + 1}]"
+        if act in ("bs", "unselect") and isinstance(py, str):
+            step += f"(py='{py}')"
+        elif act in ("commit_raw", "abort", "expand", "zh_en", "phrase"):
+            step += f"[{act}]"
+        steps.append(step)
+
+    while snap_idx < len(snapshots):
+        snap = snapshots[snap_idx]
+        snap_idx += 1
+        if isinstance(snap, dict):
+            s_dt = int(snap.get("dt", 0))
+            s_reason = str(snap.get("reason", ""))
+            s_pg = int(snap.get("pg", 0))
+            s_cands = format_candidates_short(snap.get("top_k") or [], limit=5)
+            steps.append(f"{s_dt}ms [{s_reason} p{s_pg + 1}: {s_cands}]")
+
+    if ev.get("keys_truncated"):
+        steps.append("...(truncated)")
+
+    return f"{' -> '.join(steps)} => {text}"
+
+
+def format_post_edit_timeline(pb: dict[str, Any]) -> str:
+    post_keys = pb.get("post_keys") or []
+    closed_by = str(pb.get("closed_by", ""))
+    bs = int(pb.get("bs_count", 0))
+    ctrl_bs = int(pb.get("ctrl_bs_count", 0))
+    dels = int(pb.get("del_count", 0))
+    arrows = int(pb.get("arrow_moves", 0))
+    if post_keys:
+        seq = " -> ".join(
+            f"+{int(k.get('dt', 0))}ms '{k.get('k', '')}'"
+            for k in post_keys
+            if isinstance(k, dict)
+        )
+        if pb.get("post_keys_truncated"):
+            seq += " -> ...(truncated)"
+        return f"{seq} (bs={bs}, ctrl_bs={ctrl_bs}, del={dels}, arrows={arrows}, closed_by={closed_by})"
+    first_ms = int(pb.get("first_bs_ms", 0))
+    span_ms = int(pb.get("span_ms", 0))
+    return (
+        f"+{first_ms}ms (bs={bs}, ctrl_bs={ctrl_bs}, del={dels}, arrows={arrows}, "
+        f"span={span_ms}ms, closed_by={closed_by})"
+    )
 
 
 def pct(num: int, denom: int) -> float:
@@ -141,11 +275,12 @@ def fmt_pct(num: int, denom: int) -> str:
     return f"{pct(num, denom):.1f}% ({num}/{denom})"
 
 
-def analyze(events: list[dict[str, Any]], top_n: int) -> dict[str, Any]:
+def analyze(events: list[dict[str, Any]], top_n: int, replay_n: int = 10) -> dict[str, Any]:
     latest_config: dict[str, Any] | None = None
     commits: list[dict[str, Any]] = []
     commits_by_id: dict[int, dict[str, Any]] = {}
     retype_by_target: dict[int, dict[str, Any]] = {}
+    post_bs_by_commit: dict[int, dict[str, Any]] = {}
     post_bs_events: list[dict[str, Any]] = []
     abort_events: list[dict[str, Any]] = []
     forget_events: list[dict[str, Any]] = []
@@ -164,6 +299,9 @@ def analyze(events: list[dict[str, Any]], top_n: int) -> dict[str, Any]:
                 retype_by_target[retype_of] = ev
         elif kind == "post_bs":
             post_bs_events.append(ev)
+            cid = ev.get("commit_id")
+            if isinstance(cid, int) and cid not in post_bs_by_commit:
+                post_bs_by_commit[cid] = ev
         elif kind == "abort":
             abort_events.append(ev)
         elif kind == "forget":
@@ -295,6 +433,9 @@ def analyze(events: list[dict[str, Any]], top_n: int) -> dict[str, Any]:
         recent = pb.get("recent_commits") or []
         bs_count = int(pb.get("bs_count", 0))
         ctrl_bs_count = int(pb.get("ctrl_bs_count", 0))
+        del_count = int(pb.get("del_count", 0))
+        arrow_moves = int(pb.get("arrow_moves", 0))
+        post_keys = pb.get("post_keys") or []
         first_bs_ms = int(pb.get("first_bs_ms", 0))
         closed_by = str(pb.get("closed_by", ""))
 
@@ -321,8 +462,20 @@ def analyze(events: list[dict[str, Any]], top_n: int) -> dict[str, Any]:
         new_text = str(retype_commit.get("text", "")) if retype_commit else ""
         new_type = str(retype_commit.get("type", "")) if retype_commit else ""
 
-        covers, total_recent_len = covers_recent_commits(bs_count, ctrl_bs_count, recent)
-        large_bs = ctrl_bs_count == 0 and total_recent_len > 0 and bs_count > total_recent_len + 1
+        covers, total_recent_len = covers_recent_commits(
+            bs_count, ctrl_bs_count, recent, del_count=del_count, post_keys=post_keys
+        )
+        has_ctrl_del = any(
+            isinstance(k, dict) and k.get("k") in ("Control+Delete", "Control+KP_Delete")
+            for k in post_keys
+        )
+        effective_dels = bs_count + del_count
+        large_bs = (
+            ctrl_bs_count == 0
+            and not has_ctrl_del
+            and total_recent_len > 0
+            and effective_dels > total_recent_len + 1
+        )
 
         if old_raw and new_raw and not (is_redacted_token(old_raw) or is_redacted_token(new_raw)):
             raw_dist: int | None = osa_distance(old_raw, new_raw)
@@ -345,6 +498,8 @@ def analyze(events: list[dict[str, Any]], top_n: int) -> dict[str, Any]:
                     "new_text": new_text,
                     "bs_count": bs_count,
                     "ctrl_bs_count": ctrl_bs_count,
+                    "del_count": del_count,
+                    "arrow_moves": arrow_moves,
                     "first_bs_ms": first_bs_ms,
                     "closed_by": closed_by,
                 }
@@ -390,6 +545,7 @@ def analyze(events: list[dict[str, Any]], top_n: int) -> dict[str, Any]:
             ime_errors.append(
                 {
                     "commit_id": cid,
+                    "retype_id": retype_commit.get("id") if retype_commit else None,
                     "subtype": subtype,
                     "old_raw": old_raw,
                     "old_text": old_text,
@@ -399,6 +555,8 @@ def analyze(events: list[dict[str, Any]], top_n: int) -> dict[str, Any]:
                     "new_type": new_type,
                     "bs_count": bs_count,
                     "ctrl_bs_count": ctrl_bs_count,
+                    "del_count": del_count,
+                    "arrow_moves": arrow_moves,
                     "first_bs_ms": first_bs_ms,
                     "app": pb.get("app", ""),
                 }
@@ -417,12 +575,15 @@ def analyze(events: list[dict[str, Any]], top_n: int) -> dict[str, Any]:
             typo_events.append(
                 {
                     "source": "post_bs_retype",
+                    "commit_id": cid,
+                    "retype_id": retype_commit.get("id"),
                     "old_raw": old_raw,
                     "new_raw": new_raw,
                     "old_text": old_text,
                     "new_text": new_text,
                     "dist": raw_dist,
                     "pair": pair or "",
+                    "app": pb.get("app", ""),
                 }
             )
             continue
@@ -436,8 +597,111 @@ def analyze(events: list[dict[str, Any]], top_n: int) -> dict[str, Any]:
                 "new_text": new_text,
                 "bs_count": bs_count,
                 "ctrl_bs_count": ctrl_bs_count,
+                "del_count": del_count,
+                "arrow_moves": arrow_moves,
                 "first_bs_ms": first_bs_ms,
                 "closed_by": closed_by,
+            }
+        )
+
+    # Adjacent-commit self-correction (no-backspace send-and-retype)
+    send_retypes: list[dict[str, Any]] = []
+    send_retype_subtypes: Counter[str] = Counter()
+    for prev_c, curr_c in zip(commits, commits[1:]):
+        prev_id = prev_c.get("id")
+        curr_id = curr_c.get("id")
+        if curr_c.get("retype_of") is not None:
+            continue
+        if isinstance(prev_id, int) and prev_id in retype_by_target:
+            continue
+        if str(prev_c.get("app", "")) != str(curr_c.get("app", "")):
+            continue
+        prev_ts = prev_c.get("ts_ms")
+        curr_ts = curr_c.get("ts_ms")
+        if not (isinstance(prev_ts, int) and isinstance(curr_ts, int)):
+            continue
+        delta_ms = curr_ts - prev_ts
+        if delta_ms < 0 or delta_ms > 15000:
+            continue
+
+        old_text = str(prev_c.get("text", ""))
+        new_text = str(curr_c.get("text", ""))
+        if not old_text or not new_text or old_text == new_text:
+            continue
+        old_len = int(prev_c.get("len", len(old_text)))
+        new_len = int(curr_c.get("len", len(new_text)))
+        if old_len < 2 or new_len < 2 or abs(old_len - new_len) > 1:
+            continue
+
+        old_raw = str(prev_c.get("raw", ""))
+        new_raw = str(curr_c.get("raw", ""))
+        redacted = (
+            is_redacted_token(old_raw)
+            or is_redacted_token(new_raw)
+            or is_redacted_token(old_text)
+            or is_redacted_token(new_text)
+        )
+        raw_dist: int | None = None
+        norm_dist = 1.0
+        char_overlap = 0.0
+        if redacted:
+            if not (old_raw and old_raw == new_raw):
+                continue
+            raw_dist = 0
+            norm_dist = 0.0
+        else:
+            if old_raw and new_raw:
+                raw_dist = osa_distance(old_raw, new_raw)
+                norm_dist = raw_dist / max(len(old_raw), len(new_raw), 1)
+            shared_chars = sum((Counter(old_text) & Counter(new_text)).values())
+            char_overlap = shared_chars / max(len(old_text), len(new_text), 1)
+            if not (
+                (raw_dist is not None and (raw_dist <= 2 or norm_dist <= 0.35))
+                or char_overlap >= 0.5
+            ):
+                continue
+
+        old_type = str(prev_c.get("type", ""))
+        new_type = str(curr_c.get("type", ""))
+        old_top_k = prev_c.get("top_k") or []
+        new_in_old_topk = any(
+            isinstance(c, dict) and c.get("t") == new_text for c in old_top_k
+        )
+        apostrophe_only = (
+            raw_dist == 1
+            and old_raw.replace("'", "") == new_raw.replace("'", "")
+        )
+        pair: str | None = None
+        if raw_dist == 0 or apostrophe_only:
+            if old_type == "spell" and new_type != "spell":
+                subtype = "False English Promotion"
+            elif new_in_old_topk:
+                subtype = "LM/History Mis-ranking"
+            else:
+                subtype = "OOV/Segmentation"
+        elif raw_dist is not None and (1 <= raw_dist <= 2 or norm_dist <= 0.35):
+            subtype = "Shuangpin/Pinyin Typo"
+            pair = extract_typo_pair(old_raw, new_raw)
+            if pair:
+                typo_pairs[pair] += 1
+        else:
+            subtype = "Phrase/Word Re-entry"
+
+        send_retype_subtypes[subtype] += 1
+        send_retypes.append(
+            {
+                "old_commit_id": prev_id,
+                "new_commit_id": curr_id,
+                "delta_ms": delta_ms,
+                "subtype": subtype,
+                "old_raw": old_raw,
+                "old_text": old_text,
+                "new_raw": new_raw,
+                "new_text": new_text,
+                "raw_dist": raw_dist,
+                "char_overlap": round(char_overlap, 2),
+                "pair": pair or "",
+                "app": str(prev_c.get("app", "")),
             }
         )
 
@@ -490,6 +754,11 @@ def analyze(events: list[dict[str, Any]], top_n: int) -> dict[str, Any]:
     # Concrete failure cases table
     failure_cases: list[dict[str, Any]] = []
     for err in ime_errors:
+        edit_desc = f"bs={err['bs_count']}"
+        if err.get("del_count", 0) > 0:
+            edit_desc += f", del={err['del_count']}"
+        if err.get("arrow_moves", 0) > 0:
+            edit_desc += f", arrows={err['arrow_moves']}"
         failure_cases.append(
             {
                 "severity": 100,
@@ -497,8 +766,21 @@ def analyze(events: list[dict[str, Any]], top_n: int) -> dict[str, Any]:
                 "raw": err["old_raw"],
                 "got": err["old_text"],
                 "wanted": err["new_text"],
-                "detail": f"retype raw='{err['new_raw']}', bs={err['bs_count']}, {err['first_bs_ms']}ms",
+                "detail": f"retype raw='{err['new_raw']}', {edit_desc}, {err['first_bs_ms']}ms",
                 "app": err["app"],
+            }
+        )
+    for sr in send_retypes:
+        extra = f", {sr['pair']}" if sr["pair"] else ""
+        failure_cases.append(
+            {
+                "severity": 90,
+                "category": f"Send-and-Retype (no BS): {sr['subtype']}",
+                "raw": sr["old_raw"],
+                "got": sr["old_text"],
+                "wanted": sr["new_text"],
+                "detail": f"retype raw='{sr['new_raw']}', +{sr['delta_ms'] / 1000.0:.1f}s{extra}",
+                "app": sr["app"],
             }
         )
     for c in cand_commits:
@@ -534,6 +816,166 @@ def analyze(events: list[dict[str, Any]], top_n: int) -> dict[str, Any]:
                 }
             )
     failure_cases.sort(key=lambda x: x["severity"], reverse=True)
+
+    # Keystroke-to-output error replays
+    replays: list[dict[str, Any]] = []
+    seen_replay_ids: set[tuple[str, Any]] = set()
+    if replay_n > 0:
+        for err in ime_errors:
+            if len(replays) >= replay_n:
+                break
+            cid = err.get("commit_id")
+            if ("commit", cid) in seen_replay_ids:
+                continue
+            seen_replay_ids.add(("commit", cid))
+            old_c = commits_by_id.get(cid) if isinstance(cid, int) else None
+            pb_ev = post_bs_by_commit.get(cid) if isinstance(cid, int) else None
+            new_c = (
+                commits_by_id.get(err.get("retype_id"))
+                if isinstance(err.get("retype_id"), int)
+                else None
+            )
+            replays.append(
+                {
+                    "category": f"IME Error ({err['subtype']})",
+                    "app": err.get("app", ""),
+                    "commit_id": cid,
+                    "timeline": format_keystroke_timeline(old_c)
+                    if old_c
+                    else f"raw='{err['old_raw']}' => {err['old_text']}",
+                    "post_edit": format_post_edit_timeline(pb_ev) if pb_ev else "",
+                    "retype_id": err.get("retype_id"),
+                    "retype_timeline": format_keystroke_timeline(new_c)
+                    if new_c
+                    else f"raw='{err['new_raw']}' => {err['new_text']}",
+                }
+            )
+
+        for sr in send_retypes:
+            if len(replays) >= replay_n:
+                break
+            cid = sr.get("old_commit_id")
+            if ("commit", cid) in seen_replay_ids:
+                continue
+            seen_replay_ids.add(("commit", cid))
+            old_c = commits_by_id.get(cid) if isinstance(cid, int) else None
+            new_c = (
+                commits_by_id.get(sr.get("new_commit_id"))
+                if isinstance(sr.get("new_commit_id"), int)
+                else None
+            )
+            pair_note = f", typo {sr['pair']}" if sr["pair"] else ""
+            replays.append(
+                {
+                    "category": f"Send-and-Retype (no BS, {sr['subtype']})",
+                    "app": sr.get("app", ""),
+                    "commit_id": cid,
+                    "timeline": format_keystroke_timeline(old_c)
+                    if old_c
+                    else f"raw='{sr['old_raw']}' => {sr['old_text']}",
+                    "post_edit": f"+{sr['delta_ms'] / 1000.0:.1f}s (no BS{pair_note})",
+                    "retype_id": sr.get("new_commit_id"),
+                    "retype_timeline": format_keystroke_timeline(new_c)
+                    if new_c
+                    else f"raw='{sr['new_raw']}' => {sr['new_text']}",
+                }
+            )
+
+        for typo in typo_events:
+            if len(replays) >= replay_n:
+                break
+            if typo.get("source") != "post_bs_retype":
+                continue
+            cid = typo.get("commit_id")
+            if ("commit", cid) in seen_replay_ids:
+                continue
+            seen_replay_ids.add(("commit", cid))
+            old_c = commits_by_id.get(cid) if isinstance(cid, int) else None
+            pb_ev = post_bs_by_commit.get(cid) if isinstance(cid, int) else None
+            new_c = (
+                commits_by_id.get(typo.get("retype_id"))
+                if isinstance(typo.get("retype_id"), int)
+                else None
+            )
+            pair_note = f" ({typo['pair']})" if typo.get("pair") else ""
+            replays.append(
+                {
+                    "category": f"Post-BS Typo{pair_note}",
+                    "app": typo.get("app", ""),
+                    "commit_id": cid,
+                    "timeline": format_keystroke_timeline(old_c)
+                    if old_c
+                    else f"raw='{typo['old_raw']}' => {typo['old_text']}",
+                    "post_edit": format_post_edit_timeline(pb_ev) if pb_ev else "",
+                    "retype_id": typo.get("retype_id"),
+                    "retype_timeline": format_keystroke_timeline(new_c)
+                    if new_c
+                    else f"raw='{typo['new_raw']}' => {typo['new_text']}",
+                }
+            )
+
+        high_friction_commits = [
+            c
+            for c in commits
+            if int(c.get("page", 0)) >= 1
+            or int(c.get("preedit_bs", 0)) > 0
+            or int(c.get("preedit_unselect", 0)) > 0
+        ]
+        high_friction_commits.sort(
+            key=lambda c: (
+                int(c.get("page", 0)) * 3
+                + int(c.get("preedit_unselect", 0)) * 2
+                + int(c.get("preedit_bs", 0)),
+                int(c.get("rank", 0)),
+            ),
+            reverse=True,
+        )
+        for c in high_friction_commits:
+            if len(replays) >= replay_n:
+                break
+            cid = c.get("id")
+            if ("commit", cid) in seen_replay_ids:
+                continue
+            seen_replay_ids.add(("commit", cid))
+            tags: list[str] = []
+            if int(c.get("page", 0)) >= 1:
+                tags.append(f"p{int(c.get('page', 0)) + 1}")
+            if int(c.get("preedit_bs", 0)) > 0:
+                tags.append(f"preedit_bs={c.get('preedit_bs')}")
+            if int(c.get("preedit_unselect", 0)) > 0:
+                tags.append(f"unselect={c.get('preedit_unselect')}")
+            replays.append(
+                {
+                    "category": f"High-Friction Commit ({', '.join(tags)})",
+                    "app": str(c.get("app", "")),
+                    "commit_id": cid,
+                    "timeline": format_keystroke_timeline(c),
+                    "post_edit": "",
+                    "retype_id": None,
+                    "retype_timeline": "",
+                }
+            )
+
+        for idx, a in enumerate(abort_events):
+            if len(replays) >= replay_n:
+                break
+            if (
+                int(a.get("page_turns", 0)) <= 0
+                and int(a.get("preedit_bs", 0)) <= 0
+                and not (a.get("keys") or [])
+            ):
+                continue
+            replays.append(
+                {
+                    "category": "Aborted Composition",
+                    "app": str(a.get("app", "")),
+                    "commit_id": f"abort-{idx + 1}",
+                    "timeline": format_keystroke_timeline(a),
+                    "post_edit": "",
+                    "retype_id": None,
+                    "retype_timeline": "",
+                }
+            )
 
     # Data-backed tuning hints
     hints: list[str] = []
@@ -588,6 +1030,7 @@ def analyze(events: list[dict[str, Any]], top_n: int) -> dict[str, Any]:
             "post_bs_events": len(post_bs_events),
             "confirmed_ime_errors": len(ime_errors),
             "confirmed_ime_error_rate_pct": round(pct(len(ime_errors), total_commits), 2),
+            "send_retype_corrections": len(send_retypes),
             "post_bs_non_semantic_rate_pct": round(
                 pct(len(post_bs_events) - len(semantic_rewrites), total_commits), 2
             ),
@@ -607,6 +1050,9 @@ def analyze(events: list[dict[str, Any]], top_n: int) -> dict[str, Any]:
         "post_bs_attribution": {
             "confirmed_ime_errors": len(ime_errors),
             "ime_error_subtypes": dict(ime_error_subtypes.most_common()),
+            "send_retype_corrections": len(send_retypes),
+            "send_retype_subtypes": dict(send_retype_subtypes.most_common()),
+            "send_retype_samples": send_retypes[:top_n],
             "user_pinyin_typos": len(typo_events),
             "top_typo_pairs": typo_pairs.most_common(top_n),
             "semantic_rewrites_excluded": len(semantic_rewrites),
@@ -615,6 +1061,7 @@ def analyze(events: list[dict[str, Any]], top_n: int) -> dict[str, Any]:
         },
         "preedit_hotspots": preedit_hotspots[:top_n],
         "failure_cases": failure_cases[:top_n],
+        "replays": replays,
         "tuning_hints": hints,
     }
 
@@ -677,7 +1124,7 @@ def render_markdown(
     lines.append(f"| Preedit-BS / unselect rate | {fmt_pct(s['preedit_bs_commits'], s['total_commits'])} |")
     lines.append(
         f"| Post-commit correction rate (non-semantic) | {fmt_pct(s['post_bs_events'] - report['post_bs_attribution']['semantic_rewrites_excluded'], s['total_commits'])} "
-        f"(Confirmed IME error: {fmt_pct(s['confirmed_ime_errors'], s['total_commits'])}) |"
+        f"(Confirmed IME error: {fmt_pct(s['confirmed_ime_errors'], s['total_commits'])}, Send-and-Retype no-BS: {s['send_retype_corrections']}) |"
     )
     lines.append(f"| Abort rate | {fmt_pct(s['aborts'], s['total_commits'] + s['aborts'])} |")
     lines.append(f"| Forget events | {s['forgets']} |")
@@ -730,6 +1177,12 @@ def render_markdown(
     if pb["ime_error_subtypes"]:
         for sub, cnt in pb["ime_error_subtypes"].items():
             lines.append(f"  - {sub}: {cnt}")
+    lines.append(
+        f"- **Send-and-Retype Corrections (no BS, <=15s same app)**: {pb['send_retype_corrections']}"
+    )
+    if pb["send_retype_subtypes"]:
+        for sub, cnt in pb["send_retype_subtypes"].items():
+            lines.append(f"  - {sub}: {cnt}")
     lines.append(f"- **User Pinyin Typos** (post-BS retype + preedit edits): {pb['user_pinyin_typos']}")
     if pb["top_typo_pairs"]:
         pairs_str = ", ".join(f"{pair} ({cnt})" for pair, cnt in pb["top_typo_pairs"][:10])
@@ -770,7 +1223,30 @@ def render_markdown(
             )
     lines.append("")
 
-    lines.append("## 7. Data-Backed Tuning Hints")
+    if report.get("replays"):
+        lines.append("## 7. Keystroke-to-Output Error Replay")
+        lines.append("")
+        for idx, rp in enumerate(report["replays"], start=1):
+            cid_label = (
+                f"#{rp['commit_id']}"
+                if isinstance(rp["commit_id"], int)
+                else str(rp["commit_id"])
+            )
+            app_label = f" `{rp['app']}`" if rp.get("app") else ""
+            lines.append(f"{idx}. **{rp['category']}** ({cid_label}{app_label})")
+            lines.append(f"   - {rp['timeline']}")
+            if rp.get("post_edit"):
+                lines.append(f"   - ↳ post-commit: {rp['post_edit']}")
+            if rp.get("retype_timeline"):
+                rt_id = (
+                    f" (#{rp['retype_id']})"
+                    if isinstance(rp.get("retype_id"), int)
+                    else ""
+                )
+                lines.append(f"   - ↳ retype{rt_id}: {rp['retype_timeline']}")
+        lines.append("")
+
+    lines.append("## 8. Data-Backed Tuning Hints")
     lines.append("")
     for hint in report["tuning_hints"]:
         lines.append(f"- {hint}")
@@ -800,6 +1276,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Maximum rows per top-N table (default: 20)",
     )
     parser.add_argument(
+        "--replay",
+        type=int,
+        default=10,
+        help="Maximum error/friction traces to show in Keystroke-to-Output Replay (default: 10; 0 to hide)",
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         dest="json_output",
@@ -812,7 +1294,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Error: log file not found: {args.log}", file=sys.stderr)
         return 1
 
-    report = analyze(events, top_n=max(1, args.top))
+    report = analyze(events, top_n=max(1, args.top), replay_n=max(0, args.replay))
     if args.json_output:
         payload = {
             "files": read_files,

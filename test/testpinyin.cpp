@@ -1156,12 +1156,14 @@ void testDiagnosticLogging(Instance *instance) {
         testfrontend->call<ITestFrontend::pushCommitExpectation>(fixedTop1);
         testfrontend->call<ITestFrontend::keyEvent>(uuid, Key("space"), false);
 
-        // 5. Post-commit BackSpace + immediate retype.
+        // 5. Post-commit Left + BackSpace + immediate retype.
         type(uuid, "ni");
         const auto beforeRetype =
             ic->inputPanel().candidateList()->candidate(0).text().toString();
         testfrontend->call<ITestFrontend::pushCommitExpectation>(beforeRetype);
         testfrontend->call<ITestFrontend::keyEvent>(uuid, Key("space"), false);
+        testfrontend->call<ITestFrontend::keyEvent>(uuid, Key(FcitxKey_Left),
+                                                    false);
         testfrontend->call<ITestFrontend::keyEvent>(
             uuid, Key(FcitxKey_BackSpace), false);
         type(uuid, "ni");
@@ -1169,6 +1171,19 @@ void testDiagnosticLogging(Instance *instance) {
             ic->inputPanel().candidateList()->candidate(1).text().toString();
         testfrontend->call<ITestFrontend::pushCommitExpectation>(retyped);
         testfrontend->call<ITestFrontend::keyEvent>(uuid, Key("2"), false);
+
+        // 5b. Harmless arrow navigation without deletion must NOT emit post_bs
+        // or link retype_of on the next commit.
+        testfrontend->call<ITestFrontend::keyEvent>(uuid, Key(FcitxKey_Left),
+                                                    false);
+        testfrontend->call<ITestFrontend::keyEvent>(uuid, Key(FcitxKey_Right),
+                                                    false);
+        type(uuid, "hao");
+        const auto afterArrowOnly =
+            ic->inputPanel().candidateList()->candidate(0).text().toString();
+        testfrontend->call<ITestFrontend::pushCommitExpectation>(
+            afterArrowOnly);
+        testfrontend->call<ITestFrontend::keyEvent>(uuid, Key("space"), false);
 
         // 6. Escape abort.
         type(uuid, "shijie");
@@ -1220,7 +1235,9 @@ void testDiagnosticLogging(Instance *instance) {
         bool sawPreeditBs = false;
         bool sawPostBsRetype = false;
         bool sawRetypeCommit = false;
+        bool sawArrowOnlyClean = false;
         bool sawAbort = false;
+        int postBsCountTotal = 0;
 
         for (const auto &entry : lines) {
             FCITX_ASSERT(entry.find("secretapp") == std::string::npos)
@@ -1234,37 +1251,77 @@ void testDiagnosticLogging(Instance *instance) {
                 entry.find("\"rank\":0") != std::string::npos &&
                 entry.find("\"page\":0") != std::string::npos &&
                 entry.find("\"raw\":\"nihao\"") != std::string::npos) {
+                FCITX_ASSERT(
+                    entry.find(
+                        "\"keys\":[{\"dt\":0,\"k\":\"n\",\"py\":\"n\"}") !=
+                    std::string::npos)
+                    << "Missing first key in commit trace: " << entry;
+                FCITX_ASSERT(entry.find("\"k\":\"space\",\"act\":\"select\"") !=
+                             std::string::npos)
+                    << "Missing final space key in commit trace: " << entry;
                 sawSpaceTop1 = true;
             }
             if (entry.find("\"ev\":\"commit\"") != std::string::npos &&
                 entry.find("\"trigger\":\"digit\"") != std::string::npos &&
                 entry.find("\"rank\":1") != std::string::npos &&
                 entry.find("\"page\":0") != std::string::npos) {
+                FCITX_ASSERT(entry.find("\"k\":\"2\",\"act\":\"select\"") !=
+                             std::string::npos)
+                    << "Missing digit key in commit trace: " << entry;
                 sawDigitRank1 = true;
             }
             if (entry.find("\"ev\":\"commit\"") != std::string::npos &&
                 entry.find("\"page\":1") != std::string::npos &&
                 entry.find("\"page_turns\":1") != std::string::npos) {
+                FCITX_ASSERT(
+                    entry.find("\"k\":\"equal\",\"pg\":1,\"act\":\"page\"") !=
+                    std::string::npos)
+                    << "Missing page turn key in commit trace: " << entry;
+                FCITX_ASSERT(entry.find("\"reason\":\"after_page\"") !=
+                             std::string::npos)
+                    << "Missing after_page snapshot: " << entry;
                 sawPaged = true;
             }
             if (entry.find("\"ev\":\"commit\"") != std::string::npos &&
                 entry.find("\"preedit_bs\":1") != std::string::npos &&
                 entry.find("\"before\":\"nihaox\"") != std::string::npos &&
                 entry.find("\"after\":\"nihao\"") != std::string::npos) {
+                FCITX_ASSERT(entry.find("\"k\":\"BackSpace\",\"py\":\"nihao\","
+                                        "\"act\":\"bs\"") != std::string::npos)
+                    << "Missing BackSpace key in preedit trace: " << entry;
+                FCITX_ASSERT(entry.find("\"reason\":\"before_bs\"") !=
+                             std::string::npos)
+                    << "Missing before_bs snapshot: " << entry;
                 sawPreeditBs = true;
             }
-            if (entry.find("\"ev\":\"post_bs\"") != std::string::npos &&
-                entry.find("\"closed_by\":\"retype\"") != std::string::npos &&
-                entry.find("\"bs_count\":1") != std::string::npos &&
-                entry.find("\"commit_id\":5") != std::string::npos) {
-                sawPostBsRetype = true;
+            if (entry.find("\"ev\":\"post_bs\"") != std::string::npos) {
+                postBsCountTotal++;
+                if (entry.find("\"closed_by\":\"retype\"") !=
+                        std::string::npos &&
+                    entry.find("\"bs_count\":1") != std::string::npos &&
+                    entry.find("\"arrow_moves\":1") != std::string::npos &&
+                    entry.find("\"commit_id\":5") != std::string::npos &&
+                    entry.find("\"post_keys\":[") != std::string::npos &&
+                    entry.find("\"k\":\"Left\"") != std::string::npos &&
+                    entry.find("\"k\":\"BackSpace\"") != std::string::npos) {
+                    sawPostBsRetype = true;
+                }
             }
             if (entry.find("\"ev\":\"commit\"") != std::string::npos &&
                 entry.find("\"retype_of\":5") != std::string::npos) {
                 sawRetypeCommit = true;
             }
+            if (entry.find("\"ev\":\"commit\"") != std::string::npos &&
+                entry.find("\"raw\":\"hao\"") != std::string::npos) {
+                FCITX_ASSERT(entry.find("\"retype_of\":") == std::string::npos)
+                    << "Harmless arrows should not link retype_of: " << entry;
+                sawArrowOnlyClean = true;
+            }
             if (entry.find("\"ev\":\"abort\"") != std::string::npos &&
                 entry.find("\"raw\":\"shijie\"") != std::string::npos) {
+                FCITX_ASSERT(entry.find("\"k\":\"Escape\",\"act\":\"abort\"") !=
+                             std::string::npos)
+                    << "Missing Escape key in abort trace: " << entry;
                 sawAbort = true;
             }
         }
@@ -1274,7 +1331,10 @@ void testDiagnosticLogging(Instance *instance) {
         FCITX_ASSERT(sawPaged);
         FCITX_ASSERT(sawPreeditBs);
         FCITX_ASSERT(sawPostBsRetype);
+        FCITX_ASSERT(postBsCountTotal == 1)
+            << "Expected 1 post_bs event, got " << postBsCountTotal;
         FCITX_ASSERT(sawRetypeCommit);
+        FCITX_ASSERT(sawArrowOnlyClean);
         FCITX_ASSERT(sawAbort);
     });
 }

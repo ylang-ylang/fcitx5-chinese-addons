@@ -2031,6 +2031,9 @@ void PinyinEngine::commitEnglishPhrase(InputContext *inputContext,
     phrase.append(suffix);
     if (!phrase.empty()) {
         if (accuracyLogger_.enabled()) {
+            if (state->diag_.inFlightAct.empty()) {
+                state->diag_.inFlightAct = "phrase";
+            }
             DiagnosticCommitEvent ev;
             ev.app = inputContext->program();
             ev.shuangpin = state->context_.useShuangpin();
@@ -2114,6 +2117,9 @@ bool PinyinEngine::startEnglishPhrase(KeyEvent &event) {
     state->mode_ = PinyinMode::EnglishPhrase;
     state->englishPhraseAccepted_ = word;
     state->englishPhraseCurrent_.clear();
+    if (accuracyLogger_.enabled()) {
+        state->diag_.inFlightAct = "phrase";
+    }
     event.filterAndAccept();
     updateEnglishPhraseUI(inputContext);
     return true;
@@ -2143,6 +2149,9 @@ bool PinyinEngine::handleEnglishPhrase(
         return true;
     }
     if (event.key().check(FcitxKey_Escape)) {
+        if (accuracyLogger_.enabled()) {
+            state->diag_.inFlightAct = "abort";
+        }
         const auto phrase = englishPhraseText(*state);
         emitDiagnosticAbort(inputContext, phrase, phrase);
         doReset(inputContext);
@@ -2150,6 +2159,11 @@ bool PinyinEngine::handleEnglishPhrase(
         return true;
     }
     if (event.key().check(FcitxKey_BackSpace)) {
+        if (accuracyLogger_.enabled()) {
+            state->diag_.inFlightAct = "bs";
+            state->diag_.preeditBs++;
+            recordDiagnosticSnapshot(inputContext, "before_bs");
+        }
         if (!state->englishPhraseCurrent_.empty()) {
             state->englishPhraseCurrent_.pop_back();
         } else if (!state->englishPhraseAccepted_.empty()) {
@@ -2330,6 +2344,9 @@ bool PinyinEngine::handleEnglishExpansionTrigger(KeyEvent &event) {
                          !event.isVirtual();
     if (state->englishExpansionMode_) {
         if (trigger || event.key().check(FcitxKey_Escape)) {
+            if (accuracyLogger_.enabled()) {
+                state->diag_.inFlightAct = "expand";
+            }
             leaveEnglishExpansionMode(inputContext, true);
             event.filterAndAccept();
             return true;
@@ -2337,6 +2354,9 @@ bool PinyinEngine::handleEnglishExpansionTrigger(KeyEvent &event) {
         return false;
     }
     if (trigger && showEnglishExpansionCandidates(inputContext)) {
+        if (accuracyLogger_.enabled()) {
+            state->diag_.inFlightAct = "expand";
+        }
         event.filterAndAccept();
         return true;
     }
@@ -2348,6 +2368,9 @@ void PinyinEngine::selectEnglishExpansionCandidate(InputContext *inputContext,
                                                    const std::string &word,
                                                    bool fromPhrase) {
     auto *state = inputContext->propertyFor(&factory_);
+    if (accuracyLogger_.enabled()) {
+        state->diag_.inFlightAct = "expand";
+    }
     const auto phraseRaw =
         fromPhrase ? englishPhraseText(*state) : std::string();
     leaveEnglishExpansionMode(inputContext, false);
@@ -2533,6 +2556,9 @@ bool PinyinEngine::handleChineseEnglishTrigger(KeyEvent &event) {
         event.key().check(*config_.chineseEnglishTrigger) && !event.isVirtual();
     if (state->chineseEnglishMode_) {
         if (trigger || event.key().check(FcitxKey_Escape)) {
+            if (accuracyLogger_.enabled()) {
+                state->diag_.inFlightAct = "zh_en";
+            }
             leaveChineseEnglishMode(inputContext, true);
             event.filterAndAccept();
             return true;
@@ -2541,6 +2567,9 @@ bool PinyinEngine::handleChineseEnglishTrigger(KeyEvent &event) {
     }
 
     if (trigger && showChineseEnglishCandidates(inputContext)) {
+        if (accuracyLogger_.enabled()) {
+            state->diag_.inFlightAct = "zh_en";
+        }
         event.filterAndAccept();
         return true;
     }
@@ -2552,6 +2581,9 @@ void PinyinEngine::selectChineseEnglishCandidate(InputContext *inputContext,
                                                  const std::string &word) {
     leaveChineseEnglishMode(inputContext, false);
     auto *state = inputContext->propertyFor(&factory_);
+    if (accuracyLogger_.enabled()) {
+        state->diag_.inFlightAct = "zh_en";
+    }
     auto &context = state->context_;
     auto segmentLength = context.size() - context.selectedLength();
     segmentLength = std::min(segmentLength, selectLength);
@@ -2696,6 +2728,10 @@ bool PinyinEngine::handleCandidateList(
             event.filterAndAccept();
             pageable->prev();
             state->diag_.pageTurns++;
+            if (accuracyLogger_.enabled()) {
+                state->diag_.inFlightAct = "page";
+                recordDiagnosticSnapshot(inputContext, "after_page");
+            }
             inputContext->updateUserInterface(
                 UserInterfaceComponent::InputPanel);
             return true;
@@ -2733,11 +2769,17 @@ bool PinyinEngine::handleNextPage(KeyEvent &event) const {
     if (event.key().checkKeyList(*config_.nextPage)) {
         event.filterAndAccept();
         auto *pageable = candidateList->toPageable();
-        if (pageable && pageable->hasNext()) {
+        const bool hadNext = pageable && pageable->hasNext();
+        if (hadNext) {
             auto *state = inputContext->propertyFor(&factory_);
             state->diag_.pageTurns++;
         }
         pageable->next();
+        if (hadNext && accuracyLogger_.enabled()) {
+            auto *state = inputContext->propertyFor(&factory_);
+            state->diag_.inFlightAct = "page";
+            recordDiagnosticSnapshot(inputContext, "after_page");
+        }
         inputContext->updateUserInterface(UserInterfaceComponent::InputPanel);
         return true;
     }
@@ -3249,12 +3291,100 @@ void PinyinEngine::resetPredict(InputContext *inputContext) {
     inputContext->updateUserInterface(UserInterfaceComponent::InputPanel);
 }
 
+class PinyinEngine::DiagnosticKeyGuard {
+public:
+    DiagnosticKeyGuard(PinyinEngine *engine, InputContext *ic,
+                       PinyinState *state, const Key &key, bool armed)
+        : engine_(engine), ic_(ic), state_(state), armed_(armed) {
+        if (armed_) {
+            auto &d = state_->diag_;
+            d.keyInFlight = true;
+            d.keyFinalized = false;
+            d.inFlightTsMs = AccuracyLogger::nowMs();
+            d.inFlightAct.clear();
+            d.inFlightWasActive =
+                engine_->isDiagnosticCompositionActive(state_);
+            state_->inFlightDiagKey_ = key;
+        }
+    }
+
+    ~DiagnosticKeyGuard() {
+        if (!armed_) {
+            return;
+        }
+        auto &d = state_->diag_;
+        if (d.keyInFlight && !d.keyFinalized) {
+            const bool isActiveNow =
+                engine_->isDiagnosticCompositionActive(state_);
+            if (d.inFlightWasActive || isActiveNow) {
+                engine_->finalizeInFlightDiagnosticKey(ic_);
+            }
+        }
+        d.keyInFlight = false;
+        d.keyFinalized = false;
+        d.inFlightAct.clear();
+    }
+
+    DiagnosticKeyGuard(const DiagnosticKeyGuard &) = delete;
+    DiagnosticKeyGuard &operator=(const DiagnosticKeyGuard &) = delete;
+
+private:
+    PinyinEngine *engine_;
+    InputContext *ic_;
+    PinyinState *state_;
+    bool armed_;
+};
+
+namespace {
+
+std::optional<int> classifyEmptyPostEditKey(const Key &key) {
+    if (key.check(FcitxKey_BackSpace)) {
+        return 0;
+    }
+    if (key.check(FcitxKey_BackSpace, KeyState::Ctrl)) {
+        return 1;
+    }
+    if (key.check(FcitxKey_Delete) || key.check(FcitxKey_KP_Delete)) {
+        return 2;
+    }
+    if (key.check(FcitxKey_Delete, KeyState::Ctrl) ||
+        key.check(FcitxKey_KP_Delete, KeyState::Ctrl)) {
+        return 3;
+    }
+    if (key.check(FcitxKey_Left) || key.check(FcitxKey_KP_Left) ||
+        key.check(FcitxKey_Right) || key.check(FcitxKey_KP_Right) ||
+        key.check(FcitxKey_Left, KeyState::Ctrl) ||
+        key.check(FcitxKey_KP_Left, KeyState::Ctrl) ||
+        key.check(FcitxKey_Right, KeyState::Ctrl) ||
+        key.check(FcitxKey_KP_Right, KeyState::Ctrl) ||
+        key.check(FcitxKey_Home) || key.check(FcitxKey_KP_Home) ||
+        key.check(FcitxKey_End) || key.check(FcitxKey_KP_End)) {
+        return 4;
+    }
+    return std::nullopt;
+}
+
+} // namespace
+
 void PinyinEngine::keyEvent(const InputMethodEntry &entry, KeyEvent &event) {
     FCITX_UNUSED(entry);
     PINYIN_DEBUG() << "Pinyin receive key: " << event.key() << " "
                    << event.isRelease();
     auto *inputContext = event.inputContext();
     auto *state = inputContext->propertyFor(&factory_);
+
+    bool diagArmKey = false;
+    if (accuracyLogger_.enabled()) {
+        if (isDiagnosticSensitive(inputContext)) {
+            state->diag_.clearAll();
+        } else {
+            diagArmKey = (!event.isRelease() && !event.key().isModifier()) ||
+                         (event.isRelease() && state->keyReleased_ >= 0 &&
+                          event.key().isModifier());
+        }
+    }
+    DiagnosticKeyGuard diagKeyGuard(this, inputContext, state, event.key(),
+                                    diagArmKey);
 
     std::shared_future<uint32_t> keyChr =
         std::async(std::launch::deferred, [sym = event.key().sym()] {
@@ -3308,10 +3438,6 @@ void PinyinEngine::keyEvent(const InputMethodEntry &entry, KeyEvent &event) {
 
     if (handleCloudpinyinTrigger(event)) {
         return;
-    }
-
-    if (accuracyLogger_.enabled() && isDiagnosticSensitive(inputContext)) {
-        state->diag_.clearAll();
     }
 
     auto candidateList = inputContext->inputPanel().candidateList();
@@ -3463,13 +3589,18 @@ void PinyinEngine::keyEvent(const InputMethodEntry &entry, KeyEvent &event) {
         }
         if (wasEmpty && state->diag_.postBsActive) {
             const int64_t nowMs = AccuracyLogger::nowMs();
+            const bool hadDeletion =
+                (state->diag_.postBsCount + state->diag_.postCtrlBsCount +
+                 state->diag_.postDelCount) > 0;
             if (nowMs - state->diag_.postBsLastTsMs >
                 AccuracyLogger::PostBsWindowMs) {
                 closeDiagnosticPostBs(inputContext, "timeout", true);
-            } else {
+            } else if (hadDeletion) {
                 const uint64_t retypeCommitId = state->diag_.postBsCommitId;
                 closeDiagnosticPostBs(inputContext, "retype", true);
                 state->diag_.pendingRetypeOf = retypeCommitId;
+            } else {
+                closeDiagnosticPostBs(inputContext, "other_key", true);
             }
         }
     } else if (!state->context_.empty()) {
@@ -3477,6 +3608,16 @@ void PinyinEngine::keyEvent(const InputMethodEntry &entry, KeyEvent &event) {
         if (event.key().check(FcitxKey_BackSpace)) {
             const std::string beforeInput = state->context_.userInput();
             const size_t beforeSelected = state->context_.selectedLength();
+            if (accuracyLogger_.enabled() &&
+                !isDiagnosticSensitive(inputContext)) {
+                if (*config_.useBackSpaceToUnselect && beforeSelected > 0) {
+                    state->diag_.inFlightAct = "unselect";
+                    recordDiagnosticSnapshot(inputContext, "before_unselect");
+                } else {
+                    state->diag_.inFlightAct = "bs";
+                    recordDiagnosticSnapshot(inputContext, "before_bs");
+                }
+            }
             if (*config_.useBackSpaceToUnselect &&
                 state->context_.selectedLength()) {
                 state->context_.cancel();
@@ -3506,6 +3647,12 @@ void PinyinEngine::keyEvent(const InputMethodEntry &entry, KeyEvent &event) {
         } else if (event.key().check(FcitxKey_Delete) ||
                    event.key().check(FcitxKey_KP_Delete)) {
             const std::string beforeInput = state->context_.userInput();
+            if (accuracyLogger_.enabled() &&
+                !isDiagnosticSensitive(inputContext) &&
+                state->context_.cursor() < state->context_.size()) {
+                state->diag_.inFlightAct = "bs";
+                recordDiagnosticSnapshot(inputContext, "before_bs");
+            }
             state->context_.del();
             if (accuracyLogger_.enabled() &&
                 !isDiagnosticSensitive(inputContext) &&
@@ -3524,6 +3671,17 @@ void PinyinEngine::keyEvent(const InputMethodEntry &entry, KeyEvent &event) {
         } else if (event.key().check(FcitxKey_BackSpace, KeyState::Ctrl)) {
             const std::string beforeInput = state->context_.userInput();
             const size_t beforeSelected = state->context_.selectedLength();
+            if (accuracyLogger_.enabled() &&
+                !isDiagnosticSensitive(inputContext)) {
+                if (state->context_.cursor() == beforeSelected &&
+                    beforeSelected > 0) {
+                    state->diag_.inFlightAct = "unselect";
+                    recordDiagnosticSnapshot(inputContext, "before_unselect");
+                } else {
+                    state->diag_.inFlightAct = "bs";
+                    recordDiagnosticSnapshot(inputContext, "before_bs");
+                }
+            }
             if (state->context_.cursor() == state->context_.selectedLength()) {
                 state->context_.cancel();
             }
@@ -3555,6 +3713,12 @@ void PinyinEngine::keyEvent(const InputMethodEntry &entry, KeyEvent &event) {
         } else if (event.key().check(FcitxKey_Delete, KeyState::Ctrl) ||
                    event.key().check(FcitxKey_KP_Delete, KeyState::Ctrl)) {
             const std::string beforeInput = state->context_.userInput();
+            if (accuracyLogger_.enabled() &&
+                !isDiagnosticSensitive(inputContext) &&
+                state->context_.cursor() < state->context_.size()) {
+                state->diag_.inFlightAct = "bs";
+                recordDiagnosticSnapshot(inputContext, "before_bs");
+            }
             auto cursor = state->context_.pinyinAfterCursor();
             if (cursor >= 0 &&
                 static_cast<size_t>(cursor) <= state->context_.size()) {
@@ -3587,6 +3751,13 @@ void PinyinEngine::keyEvent(const InputMethodEntry &entry, KeyEvent &event) {
         } else if (event.key().check(FcitxKey_Left) ||
                    event.key().check(FcitxKey_KP_Left)) {
             const size_t beforeSelected = state->context_.selectedLength();
+            if (accuracyLogger_.enabled() &&
+                !isDiagnosticSensitive(inputContext) &&
+                state->context_.cursor() == beforeSelected &&
+                beforeSelected > 0) {
+                state->diag_.inFlightAct = "unselect";
+                recordDiagnosticSnapshot(inputContext, "before_unselect");
+            }
             if (state->context_.cursor() == state->context_.selectedLength()) {
                 state->context_.cancel();
             }
@@ -3613,6 +3784,13 @@ void PinyinEngine::keyEvent(const InputMethodEntry &entry, KeyEvent &event) {
         } else if (event.key().check(FcitxKey_Left, KeyState::Ctrl) ||
                    event.key().check(FcitxKey_KP_Left, KeyState::Ctrl)) {
             const size_t beforeSelected = state->context_.selectedLength();
+            if (accuracyLogger_.enabled() &&
+                !isDiagnosticSensitive(inputContext) &&
+                state->context_.cursor() == beforeSelected &&
+                beforeSelected > 0) {
+                state->diag_.inFlightAct = "unselect";
+                recordDiagnosticSnapshot(inputContext, "before_unselect");
+            }
             if (state->context_.cursor() == state->context_.selectedLength()) {
                 state->context_.cancel();
             }
@@ -3638,6 +3816,9 @@ void PinyinEngine::keyEvent(const InputMethodEntry &entry, KeyEvent &event) {
             state->diag_.cursorMoves++;
             event.filterAndAccept();
         } else if (event.key().check(FcitxKey_Escape)) {
+            if (accuracyLogger_.enabled()) {
+                state->diag_.inFlightAct = "abort";
+            }
             emitDiagnosticAbort(inputContext);
             state->context_.clear();
             state->diag_.resetComposition();
@@ -3645,6 +3826,7 @@ void PinyinEngine::keyEvent(const InputMethodEntry &entry, KeyEvent &event) {
         } else if (event.key().checkKeyList(*config_.commitRawInput)) {
             auto text = preeditCommitString(inputContext);
             if (accuracyLogger_.enabled()) {
+                state->diag_.inFlightAct = "commit_raw";
                 DiagnosticCommitEvent ev;
                 ev.app = inputContext->program();
                 ev.shuangpin = state->context_.useShuangpin();
@@ -3726,6 +3908,7 @@ void PinyinEngine::keyEvent(const InputMethodEntry &entry, KeyEvent &event) {
                     seg.text = std::string(chr);
                     state->diag_.segments.push_back(std::move(seg));
                     state->diag_.pendingTrigger = "single_char";
+                    state->diag_.inFlightAct = "select";
                 }
                 state->context_.selectCustom(segmentLength, chr);
                 event.filterAndAccept();
@@ -3753,11 +3936,16 @@ void PinyinEngine::keyEvent(const InputMethodEntry &entry, KeyEvent &event) {
                 return;
             }
         }
-        handleDiagnosticEmptyBackspace(inputContext, false);
+        handleDiagnosticPostEditKey(inputContext, event.key(),
+                                    DiagnosticPostEditKind::BackSpace);
         handledEmptyBs = true;
-    } else if (event.key().check(FcitxKey_BackSpace, KeyState::Ctrl)) {
-        handleDiagnosticEmptyBackspace(inputContext, true);
-        handledEmptyBs = true;
+    } else if (accuracyLogger_.enabled()) {
+        if (auto postKind = classifyEmptyPostEditKey(event.key())) {
+            handleDiagnosticPostEditKey(
+                inputContext, event.key(),
+                static_cast<DiagnosticPostEditKind>(*postKind));
+            handledEmptyBs = true;
+        }
     }
     if (wasEmpty && state->context_.empty() && !handledEmptyBs) {
         closeDiagnosticPostBs(inputContext, "other_key", true);
@@ -4133,6 +4321,38 @@ bool PinyinEngine::isDiagnosticSensitive(InputContext *inputContext) const {
                                 CapabilityFlag::PasswordOrSensitive);
 }
 
+bool PinyinEngine::isDiagnosticCompositionActive(
+    const PinyinState *state) const {
+    return !state->context_.empty() || state->mode_ != PinyinMode::Normal ||
+           state->chineseEnglishMode_ || state->englishExpansionMode_;
+}
+
+std::string PinyinEngine::currentDiagnosticPy(const PinyinState *state) const {
+    if (state->mode_ == PinyinMode::EnglishPhrase) {
+        return englishPhraseText(*state);
+    }
+    if (state->mode_ == PinyinMode::StrokeFilter &&
+        !state->strokeBuffer_.empty()) {
+        return stringutils::concat(state->context_.userInput(), "`",
+                                   state->strokeBuffer_.userInput());
+    }
+    return state->context_.userInput();
+}
+
+int PinyinEngine::currentDiagnosticPage(InputContext *inputContext) const {
+    if (!inputContext) {
+        return 0;
+    }
+    auto candidateList = inputContext->inputPanel().candidateList();
+    if (!candidateList) {
+        return 0;
+    }
+    if (const auto *pageable = candidateList->toPageable()) {
+        return std::max(0, pageable->currentPage());
+    }
+    return 0;
+}
+
 std::vector<DiagnosticCandidateSnapshot>
 PinyinEngine::snapshotDiagnosticTopK(InputContext *inputContext) const {
     std::vector<DiagnosticCandidateSnapshot> result;
@@ -4179,6 +4399,127 @@ PinyinEngine::snapshotDiagnosticTopK(InputContext *inputContext) const {
         }
     }
     return result;
+}
+
+std::vector<DiagnosticCandidateSnapshot>
+PinyinEngine::snapshotDiagnosticCurrentPage(InputContext *inputContext) const {
+    std::vector<DiagnosticCandidateSnapshot> result;
+    if (!inputContext) {
+        return result;
+    }
+    auto candidateList = inputContext->inputPanel().candidateList();
+    if (!candidateList || candidateList->empty()) {
+        return result;
+    }
+    auto *state = inputContext->propertyFor(&factory_);
+    const auto &pinyinCandidates = state->context_.candidatesToCursor();
+
+    const int maxItems =
+        std::min<int>(std::max(1, *config_.pageSize),
+                      static_cast<int>(AccuracyLogger::MaxSnapshotTopK));
+    const int count = std::min<int>(candidateList->size(), maxItems);
+    result.reserve(count);
+    for (int i = 0; i < count; ++i) {
+        const auto &candidate = candidateList->candidate(i);
+        const auto classified = classifyCandidate(candidate);
+        DiagnosticCandidateSnapshot snap;
+        snap.text = candidate.text().toStringForCommit();
+        snap.type = classified.type;
+        snap.forceFirst = classified.forceFirst;
+        if (const auto *py =
+                dynamic_cast<const PinyinCandidateWord *>(&candidate)) {
+            if (py->candidateIndex() >= 0 &&
+                static_cast<size_t>(py->candidateIndex()) <
+                    pinyinCandidates.size()) {
+                snap.score = pinyinCandidates[py->candidateIndex()].score();
+            }
+        }
+        result.push_back(std::move(snap));
+    }
+    return result;
+}
+
+void PinyinEngine::recordDiagnosticSnapshot(InputContext *inputContext,
+                                            std::string_view reason) const {
+    if (!accuracyLogger_.enabled() || isDiagnosticSensitive(inputContext)) {
+        return;
+    }
+    auto *state = inputContext->propertyFor(&factory_);
+    auto &d = state->diag_;
+    if (d.snapshots.size() >= AccuracyLogger::MaxSnapshots) {
+        return;
+    }
+    auto topK = snapshotDiagnosticCurrentPage(inputContext);
+    if (topK.empty()) {
+        return;
+    }
+    const int64_t nowMs = AccuracyLogger::nowMs();
+    const int64_t dtMs =
+        d.compStartTsMs > 0 ? std::max<int64_t>(0, nowMs - d.compStartTsMs) : 0;
+    std::string py = currentDiagnosticPy(state);
+    const int pg = currentDiagnosticPage(inputContext);
+    if (!d.snapshots.empty()) {
+        const auto &prev = d.snapshots.back();
+        if (prev.reason == reason && prev.py == py && prev.pg == pg &&
+            prev.topK == topK) {
+            return;
+        }
+    }
+    d.snapshots.push_back(DiagnosticIntermediateSnapshot{
+        .dtMs = dtMs,
+        .reason = std::string(reason),
+        .py = std::move(py),
+        .pg = pg,
+        .topK = std::move(topK),
+    });
+}
+
+void PinyinEngine::finalizeInFlightDiagnosticKey(
+    InputContext *inputContext) const {
+    if (!accuracyLogger_.enabled() || isDiagnosticSensitive(inputContext)) {
+        return;
+    }
+    auto *state = inputContext->propertyFor(&factory_);
+    auto &d = state->diag_;
+    if (!d.keyInFlight || d.keyFinalized) {
+        return;
+    }
+    d.keyFinalized = true;
+
+    if (d.keys.size() >= AccuracyLogger::MaxKeys) {
+        d.keysTruncated = true;
+        return;
+    }
+    if (d.keys.empty()) {
+        d.compStartTsMs = d.inFlightTsMs;
+    }
+    const int64_t dtMs = std::max<int64_t>(0, d.inFlightTsMs - d.compStartTsMs);
+    DiagnosticKeyEvent keyEv;
+    keyEv.dtMs = dtMs;
+    keyEv.key = state->inFlightDiagKey_.toString();
+
+    const std::string py = currentDiagnosticPy(state);
+    if (py != d.lastRecordedPy) {
+        keyEv.py = py;
+        d.lastRecordedPy = py;
+    }
+    if (state->mode_ == PinyinMode::Normal && !state->context_.empty()) {
+        const size_t cur = state->context_.cursor();
+        if (cur != py.size()) {
+            keyEv.cur = cur;
+        }
+    }
+    const int pg = inputContext && inputContext->inputPanel().candidateList()
+                       ? currentDiagnosticPage(inputContext)
+                       : d.lastRecordedPg;
+    if (pg > 0 || pg != d.lastRecordedPg) {
+        keyEv.pg = pg;
+    }
+    d.lastRecordedPg = pg;
+    if (!d.inFlightAct.empty()) {
+        keyEv.act = d.inFlightAct;
+    }
+    d.keys.push_back(std::move(keyEv));
 }
 
 DiagnosticSegmentRecord
@@ -4251,6 +4592,9 @@ void PinyinEngine::recordDiagnosticCandidateSelect(
         state->diag_.clearAll();
         return;
     }
+    if (state->diag_.inFlightAct.empty()) {
+        state->diag_.inFlightAct = "select";
+    }
     if (state->diag_.initialSeg.empty() && !state->context_.empty()) {
         state->diag_.initialSeg =
             state->context_.preedit(libime::PinyinPreeditMode::RawText);
@@ -4269,6 +4613,9 @@ void PinyinEngine::recordDiagnosticStrokeCommit(InputContext *inputContext,
     if (isDiagnosticSensitive(inputContext)) {
         state->diag_.clearAll();
         return;
+    }
+    if (state->diag_.inFlightAct.empty()) {
+        state->diag_.inFlightAct = "select";
     }
     auto seg = buildDiagnosticSegment(inputContext, candidate);
     DiagnosticCommitEvent ev;
@@ -4307,6 +4654,9 @@ void PinyinEngine::recordDiagnosticPredictCommit(InputContext *inputContext,
     if (isDiagnosticSensitive(inputContext)) {
         state->diag_.clearAll();
         return;
+    }
+    if (state->diag_.inFlightAct.empty()) {
+        state->diag_.inFlightAct = "select";
     }
     auto seg = buildDiagnosticSegment(inputContext, candidate);
     DiagnosticCommitEvent ev;
@@ -4392,6 +4742,10 @@ void PinyinEngine::emitDiagnosticCommit(InputContext *inputContext,
         state->diag_.clearAll();
         return;
     }
+    finalizeInFlightDiagnosticKey(inputContext);
+    event.keys = state->diag_.keys;
+    event.keysTruncated = state->diag_.keysTruncated;
+    event.snapshots = state->diag_.snapshots;
     const int64_t nowMs = AccuracyLogger::nowMs();
     const uint64_t id = accuracyLogger_.logCommit(event);
     if (id == 0) {
@@ -4433,6 +4787,7 @@ void PinyinEngine::emitDiagnosticAbort(InputContext *inputContext,
     if (raw.empty()) {
         return;
     }
+    finalizeInFlightDiagnosticKey(inputContext);
     DiagnosticAbortEvent ev;
     ev.app = inputContext->program();
     ev.shuangpin = state->context_.useShuangpin();
@@ -4449,6 +4804,9 @@ void PinyinEngine::emitDiagnosticAbort(InputContext *inputContext,
     ev.preeditEdits = state->diag_.preeditEdits;
     ev.segs = state->diag_.segments;
     ev.topK = snapshotDiagnosticTopK(inputContext);
+    ev.keys = state->diag_.keys;
+    ev.keysTruncated = state->diag_.keysTruncated;
+    ev.snapshots = state->diag_.snapshots;
     accuracyLogger_.logAbort(ev);
 }
 
@@ -4460,7 +4818,10 @@ void PinyinEngine::closeDiagnosticPostBs(InputContext *inputContext,
         state->diag_.clearAll();
         return;
     }
-    if (accuracyLogger_.enabled() && state->diag_.postBsActive) {
+    const bool hadDeletion =
+        (state->diag_.postBsCount + state->diag_.postCtrlBsCount +
+         state->diag_.postDelCount) > 0;
+    if (accuracyLogger_.enabled() && state->diag_.postBsActive && hadDeletion) {
         const int64_t nowMs = AccuracyLogger::nowMs();
         std::string effectiveClosedBy(closedBy);
         if (effectiveClosedBy != "timeout" &&
@@ -4473,11 +4834,15 @@ void PinyinEngine::closeDiagnosticPostBs(InputContext *inputContext,
         ev.recentCommits = state->diag_.postBsRecentCommits;
         ev.bsCount = state->diag_.postBsCount;
         ev.ctrlBsCount = state->diag_.postCtrlBsCount;
-        ev.firstBsMs = state->diag_.postBsFirstMs;
+        ev.delCount = state->diag_.postDelCount;
+        ev.arrowMoves = state->diag_.postArrowMoves;
+        ev.firstBsMs = std::max<int64_t>(0, state->diag_.postBsFirstMs);
         ev.spanMs = std::max<int64_t>(0, state->diag_.postBsLastTsMs -
                                              state->diag_.postBsStartTsMs);
         ev.closedBy = std::move(effectiveClosedBy);
         ev.app = state->diag_.postBsApp;
+        ev.postKeys = state->diag_.postKeys;
+        ev.postKeysTruncated = state->diag_.postKeysTruncated;
         accuracyLogger_.logPostBs(ev);
     }
     state->diag_.clearPostBsWindow();
@@ -4486,8 +4851,9 @@ void PinyinEngine::closeDiagnosticPostBs(InputContext *inputContext,
     }
 }
 
-void PinyinEngine::handleDiagnosticEmptyBackspace(InputContext *inputContext,
-                                                  bool isCtrl) {
+void PinyinEngine::handleDiagnosticPostEditKey(InputContext *inputContext,
+                                               const Key &key,
+                                               DiagnosticPostEditKind kind) {
     if (!accuracyLogger_.enabled()) {
         return;
     }
@@ -4497,41 +4863,63 @@ void PinyinEngine::handleDiagnosticEmptyBackspace(InputContext *inputContext,
         return;
     }
     const int64_t nowMs = AccuracyLogger::nowMs();
-    if (state->diag_.postBsActive) {
-        if (nowMs - state->diag_.postBsLastTsMs >
-            AccuracyLogger::PostBsWindowMs) {
-            closeDiagnosticPostBs(inputContext, "timeout", true);
-        } else {
-            if (isCtrl) {
-                state->diag_.postCtrlBsCount++;
-            } else {
-                state->diag_.postBsCount++;
-            }
-            state->diag_.postBsLastTsMs = nowMs;
-            return;
-        }
+    if (state->diag_.postBsActive &&
+        nowMs - state->diag_.postBsLastTsMs > AccuracyLogger::PostBsWindowMs) {
+        closeDiagnosticPostBs(inputContext, "timeout", true);
     }
 
-    std::erase_if(
-        state->diag_.recentCommits, [nowMs](const DiagnosticRecentCommit &rc) {
-            return nowMs - rc.tsMs > AccuracyLogger::RecentCommitWindowMs;
-        });
-    if (state->diag_.recentCommits.empty()) {
-        return;
+    if (!state->diag_.postBsActive) {
+        std::erase_if(state->diag_.recentCommits,
+                      [nowMs](const DiagnosticRecentCommit &rc) {
+                          return nowMs - rc.tsMs >
+                                 AccuracyLogger::RecentCommitWindowMs;
+                      });
+        if (state->diag_.recentCommits.empty()) {
+            return;
+        }
+        const int64_t deltaMs = nowMs - state->diag_.recentCommits.back().tsMs;
+        if (deltaMs < 0 || deltaMs > AccuracyLogger::PostBsWindowMs) {
+            return;
+        }
+        state->diag_.postBsActive = true;
+        state->diag_.postBsCommitId = state->diag_.recentCommits.back().id;
+        state->diag_.postBsCommitTsMs = state->diag_.recentCommits.back().tsMs;
+        state->diag_.postBsRecentCommits = state->diag_.recentCommits;
+        state->diag_.postBsStartTsMs = nowMs;
+        state->diag_.postBsApp = inputContext->program();
     }
-    const int64_t deltaMs = nowMs - state->diag_.recentCommits.back().tsMs;
-    if (deltaMs < 0 || deltaMs > AccuracyLogger::PostBsWindowMs) {
-        return;
+
+    const int64_t relMs =
+        std::max<int64_t>(0, nowMs - state->diag_.postBsCommitTsMs);
+    bool isDeletion = false;
+    switch (kind) {
+    case DiagnosticPostEditKind::BackSpace:
+        state->diag_.postBsCount++;
+        isDeletion = true;
+        break;
+    case DiagnosticPostEditKind::CtrlBackSpace:
+        state->diag_.postCtrlBsCount++;
+        isDeletion = true;
+        break;
+    case DiagnosticPostEditKind::Delete:
+    case DiagnosticPostEditKind::CtrlDelete:
+        state->diag_.postDelCount++;
+        isDeletion = true;
+        break;
+    case DiagnosticPostEditKind::Arrow:
+        state->diag_.postArrowMoves++;
+        break;
     }
-    state->diag_.postBsActive = true;
-    state->diag_.postBsCommitId = state->diag_.recentCommits.back().id;
-    state->diag_.postBsRecentCommits = state->diag_.recentCommits;
-    state->diag_.postBsFirstMs = deltaMs;
-    state->diag_.postBsStartTsMs = nowMs;
+    if (isDeletion && state->diag_.postBsFirstMs < 0) {
+        state->diag_.postBsFirstMs = relMs;
+    }
     state->diag_.postBsLastTsMs = nowMs;
-    state->diag_.postBsCount = isCtrl ? 0 : 1;
-    state->diag_.postCtrlBsCount = isCtrl ? 1 : 0;
-    state->diag_.postBsApp = inputContext->program();
+    if (state->diag_.postKeys.size() < AccuracyLogger::MaxPostKeys) {
+        state->diag_.postKeys.push_back(
+            DiagnosticPostKeyEvent{.dtMs = relMs, .key = key.toString()});
+    } else {
+        state->diag_.postKeysTruncated = true;
+    }
 }
 
 } // namespace fcitx
