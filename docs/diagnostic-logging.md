@@ -2,7 +2,28 @@
 
 This fork includes an opt-in local diagnostic logger for measuring real-world Pinyin / Shuangpin candidate accuracy, paging friction, and post-commit corrections without changing IME behavior.
 
-## Enable Logging
+## One-Click Update & Enable
+
+Run one command from anywhere to fetch the latest `feature/english-fuzzy-translation` commit, build and install (`makepkg`/`pacman` on Arch Linux; CMake+Ninja on Debian/Ubuntu and other distros), restart `fcitx5`, enable diagnostic logging, and install the `fcitx5-ime-ctl` helper CLI:
+
+```bash
+bash <(curl -fsSL https://raw.githubusercontent.com/ylang-ylang/fcitx5-chinese-addons/feature/english-fuzzy-translation/tools/update-ime.sh) --diag-on
+```
+
+After the first run, use `~/.local/bin/fcitx5-ime-ctl`:
+
+```bash
+fcitx5-ime-ctl status             # Installed commit, libpinyin.so, fcitx5 state, config & log size
+fcitx5-ime-ctl analyze            # Run offline accuracy & friction report on local log
+fcitx5-ime-ctl diag on            # Enable logging and reload running fcitx5 immediately
+fcitx5-ime-ctl diag off           # Disable logging and reload running fcitx5 immediately
+fcitx5-ime-ctl update             # Pull latest fork commit, rebuild, install & restart fcitx5
+fcitx5-ime-ctl restart            # Restart fcitx5 (systemd user service or fcitx5 -r -d)
+```
+
+Optional flags: `--redact-on` / `--redact-off` (hash typed text and candidates locally), `--run-tests`, `--no-gui`, `--method arch|cmake`.
+
+## Manual Configuration
 
 Logging is **disabled by default** (`DiagnosticLogEnabled=False`) and performs zero disk I/O when off.
 
@@ -49,20 +70,20 @@ Reload configuration (e.g. `fcitx5-remote -r`).
 
 ## Run Offline Analysis
 
-Use the pure-Python (stdlib-only) analyzer:
+Use `fcitx5-ime-ctl analyze` (or run `./tools/analyze-diagnostic-log.py` directly; pure Python 3 stdlib):
 
 ```bash
-./tools/analyze-diagnostic-log.py
+fcitx5-ime-ctl analyze
 ```
 
 Common options:
 
 ```bash
 # Analyze a specific log file (also reads <path>.1 automatically unless --no-rotated is passed)
-./tools/analyze-diagnostic-log.py --log ~/.local/share/fcitx5/pinyin/diagnostic.jsonl --top 25
+fcitx5-ime-ctl analyze --log ~/.local/share/fcitx5/pinyin/diagnostic.jsonl --top 25
 
 # Emit structured JSON instead of Markdown
-./tools/analyze-diagnostic-log.py --json
+fcitx5-ime-ctl analyze --json
 ```
 
 The report summarizes active config & dictionaries, headline KPIs (Top-1, Page-1, digit-select, paged, multi-segment, preedit-BS, post-commit correction, abort, per-app breakdown), high-frequency friction words with top rank-0 spoilers, post-commit backspace attribution (Confirmed IME Error vs. User Pinyin Typo vs. excluded Semantic Rewrite), preedit correction hotspots, concrete failure cases, and data-backed tuning hints.
