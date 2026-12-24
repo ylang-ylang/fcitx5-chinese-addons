@@ -86,7 +86,7 @@ Commands:
   update [options]          Fetch latest fork commit, build, install, restart fcitx5
   diag <on|off|status>      Toggle or inspect DiagnosticLogEnabled in pinyin.conf
   log-path                  Print the local diagnostic.jsonl path
-  restart                   Cleanly restart running fcitx5 (systemd user or fcitx5 -r -d)
+  restart                   Cleanly restart running fcitx5 (systemd user, Sway, or detached)
   status                    Show installed commit, libpinyin.so, fcitx5, config & log status
   help                      Show this help
 
@@ -296,29 +296,66 @@ fcitx5_pids() {
     fi
 }
 
+adopt_session_env_pair() {
+    local key="$1"
+    local val="$2"
+    [ -n "$val" ] || return 1
+    case "$key" in
+        WAYLAND_DISPLAY|DISPLAY|XDG_RUNTIME_DIR|DBUS_SESSION_BUS_ADDRESS|SWAYSOCK|XDG_CURRENT_DESKTOP)
+            if [ -z "${!key:-}" ]; then
+                export "$key=$val"
+                return 0
+            fi
+            ;;
+        XDG_SESSION_TYPE)
+            if [ -z "${!key:-}" ] || { [ "${!key}" = "tty" ] && [ "$val" != "tty" ]; }; then
+                export "$key=$val"
+                return 0
+            fi
+            ;;
+    esac
+    return 1
+}
+
 adopt_fcitx5_session_env() {
     local quiet="${1:-}"
     local pid entry key val
     local adopted=()
 
     pid="$(fcitx5_pids | head -n 1)"
-    [ -n "$pid" ] && [ -r "/proc/$pid/environ" ] || return 0
+    if [ -n "$pid" ] && [ -r "/proc/$pid/environ" ]; then
+        while IFS= read -r -d '' entry || [ -n "$entry" ]; do
+            key="${entry%%=*}"
+            val="${entry#*=}"
+            if adopt_session_env_pair "$key" "$val"; then
+                adopted+=("$key=$val")
+            fi
+        done < "/proc/$pid/environ"
 
-    while IFS= read -r -d '' entry || [ -n "$entry" ]; do
-        key="${entry%%=*}"
-        val="${entry#*=}"
-        case "$key" in
-            WAYLAND_DISPLAY|DISPLAY|XDG_RUNTIME_DIR|DBUS_SESSION_BUS_ADDRESS|SWAYSOCK|XDG_SESSION_TYPE|XDG_CURRENT_DESKTOP)
-                if [ -z "${!key:-}" ] && [ -n "$val" ]; then
-                    export "$key=$val"
-                    adopted+=("$key=$val")
-                fi
-                ;;
-        esac
-    done < "/proc/$pid/environ"
+        if [ "$quiet" != "--quiet" ] && [ "${#adopted[@]}" -gt 0 ]; then
+            info "Adopted session environment from running fcitx5 (PID $pid): ${adopted[*]}"
+        fi
+        return 0
+    fi
 
-    if [ "$quiet" != "--quiet" ] && [ "${#adopted[@]}" -gt 0 ]; then
-        info "Adopted session environment from running fcitx5 (PID $pid): ${adopted[*]}"
+    # Fallback when fcitx5 is not running: adopt graphical env from systemd user manager
+    if [ -z "${WAYLAND_DISPLAY:-}" ] && [ -z "${DISPLAY:-}" ] && [ -z "${SWAYSOCK:-}" ] \
+        && command -v systemctl >/dev/null 2>&1 && [ -n "${XDG_RUNTIME_DIR:-}" ]; then
+        while IFS= read -r entry; do
+            case "$entry" in
+                *=*)
+                    key="${entry%%=*}"
+                    val="${entry#*=}"
+                    if adopt_session_env_pair "$key" "$val"; then
+                        adopted+=("$key=$val")
+                    fi
+                    ;;
+            esac
+        done < <(systemctl --user show-environment 2>/dev/null || true)
+
+        if [ "$quiet" != "--quiet" ] && [ "${#adopted[@]}" -gt 0 ]; then
+            info "Adopted session environment from systemd user manager: ${adopted[*]}"
+        fi
     fi
 }
 
@@ -329,6 +366,94 @@ fcitx5_is_responsive() {
 fcitx5_uses_systemd() {
     command -v systemctl >/dev/null 2>&1 \
         && systemctl --user is-active --quiet fcitx5.service 2>/dev/null
+}
+
+sway_ipc_available() {
+    [ -n "${SWAYSOCK:-}" ] \
+        && [ -S "$SWAYSOCK" ] \
+        && command -v swaymsg >/dev/null 2>&1 \
+        && swaymsg -s "$SWAYSOCK" -t get_version >/dev/null 2>&1
+}
+
+systemd_user_available() {
+    local state=""
+    command -v systemd-run >/dev/null 2>&1 \
+        && command -v systemctl >/dev/null 2>&1 \
+        && [ -n "${XDG_RUNTIME_DIR:-}" ] \
+        && [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] || return 1
+    state="$(systemctl --user is-system-running 2>/dev/null || true)"
+    case "$state" in
+        running|degraded) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+filter_new_pids() {
+    local cur_list="$1"
+    local old_list="$2"
+    local p old matched out=""
+
+    for p in $cur_list; do
+        matched=0
+        for old in $old_list; do
+            if [ "$p" = "$old" ]; then
+                matched=1
+                break
+            fi
+        done
+        if [ "$matched" -eq 0 ]; then
+            out="${out:+$out }$p"
+        fi
+    done
+
+    printf '%s\n' "$out"
+}
+
+launch_fcitx5_detached() {
+    local fcitx5_bin="$1"
+
+    # 1. Prefer Sway's own IPC exec so fcitx5 stays in Sway's session cgroup & env
+    if sway_ipc_available; then
+        info "Restarting fcitx5 via Sway session (swaymsg exec)..."
+        if swaymsg -q -s "$SWAYSOCK" -- exec "$fcitx5_bin" -d --replace </dev/null >/dev/null 2>&1; then
+            return 0
+        fi
+        warn "swaymsg exec failed; falling back to next launch method."
+    fi
+
+    # 2. Otherwise run as a transient systemd user unit under user@UID.service
+    #    (detached from SSH session-*.scope, immune to KillUserProcesses=yes)
+    if systemd_user_available; then
+        info "Restarting fcitx5 via systemd user transient unit (systemd-run --user)..."
+        local sd_args=(
+            --user
+            --quiet
+            --collect
+            --no-block
+            "--description=Fcitx5 input method"
+        )
+        local var
+        for var in WAYLAND_DISPLAY DISPLAY XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS SWAYSOCK XDG_SESSION_TYPE XDG_CURRENT_DESKTOP; do
+            if [ -n "${!var:-}" ]; then
+                if [ "$var" = "XDG_SESSION_TYPE" ] && [ "${!var}" = "tty" ]; then
+                    continue
+                fi
+                sd_args+=("--setenv=${var}=${!var}")
+            fi
+        done
+        if systemd-run "${sd_args[@]}" -- "$fcitx5_bin" --replace </dev/null >/dev/null 2>&1; then
+            return 0
+        fi
+        warn "systemd-run --user failed; falling back to direct launch."
+    fi
+
+    # 3. Fallback for non-systemd environments
+    info "Restarting fcitx5 (fcitx5 -d --replace)..."
+    if command -v nohup >/dev/null 2>&1; then
+        nohup "$fcitx5_bin" -d --replace </dev/null >/dev/null 2>&1 || warn "fcitx5 -d --replace returned non-zero."
+    else
+        "$fcitx5_bin" -d --replace </dev/null >/dev/null 2>&1 || warn "fcitx5 -d --replace returned non-zero."
+    fi
 }
 
 check_stale_loaded_libpinyin() {
@@ -394,13 +519,14 @@ restart_fcitx5() {
     if fcitx5_uses_systemd; then
         info "Restarting fcitx5 via systemd user service (fcitx5.service)..."
         systemctl --user restart fcitx5.service
-    elif [ -n "${old_pids// /}" ] || [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; then
-        if ! command -v fcitx5 >/dev/null 2>&1; then
+    elif [ -n "${old_pids// /}" ] || [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ] || [ -n "${SWAYSOCK:-}" ]; then
+        local fcitx5_bin=""
+        fcitx5_bin="$(command -v fcitx5 2>/dev/null || true)"
+        if [ -z "$fcitx5_bin" ]; then
             warn "fcitx5 binary not found in PATH; skipping restart."
             return 0
         fi
-        info "Restarting fcitx5 (fcitx5 -d --replace)..."
-        fcitx5 -d --replace </dev/null >/dev/null 2>&1 || warn "fcitx5 -d --replace returned non-zero."
+        launch_fcitx5_detached "$fcitx5_bin"
     else
         info "fcitx5 is not running and no DISPLAY/WAYLAND_DISPLAY is set; skipping restart."
         return 0
@@ -408,7 +534,7 @@ restart_fcitx5() {
 
     # Wait for old PIDs to exit so old PinyinEngine::save() cannot race later config edits
     if [ -n "${old_pids// /}" ]; then
-        for i in $(seq 1 25); do
+        for i in $(seq 1 30); do
             local still_alive=0
             for pid in $old_pids; do
                 if kill -0 "$pid" 2>/dev/null; then
@@ -426,17 +552,24 @@ restart_fcitx5() {
         fi
     fi
 
-    # Wait briefly for new fcitx5 to accept DBus commands
-    for i in $(seq 1 25); do
-        if fcitx5_is_responsive; then
-            ok "fcitx5 restarted and responding (PID: $(fcitx5_pids | tr '\n' ' ' | sed 's/ $//'))."
+    # Wait briefly for a new fcitx5 process to accept DBus commands
+    local cur_pids="" new_pids=""
+    for i in $(seq 1 30); do
+        cur_pids="$(fcitx5_pids | tr '\n' ' ' | sed 's/ $//')"
+        new_pids="$(filter_new_pids "$cur_pids" "$old_pids")"
+        if [ -n "$new_pids" ] && fcitx5_is_responsive; then
+            ok "fcitx5 restarted and responding (PID: $new_pids)."
             return 0
         fi
         sleep 0.2
     done
 
-    if [ -n "$(fcitx5_pids)" ]; then
-        ok "fcitx5 process is running (PID: $(fcitx5_pids | tr '\n' ' ' | sed 's/ $//'))."
+    cur_pids="$(fcitx5_pids | tr '\n' ' ' | sed 's/ $//')"
+    new_pids="$(filter_new_pids "$cur_pids" "$old_pids")"
+    if [ -n "$new_pids" ]; then
+        ok "fcitx5 process is running (PID: $new_pids)."
+    elif [ -n "$cur_pids" ]; then
+        warn "Previous fcitx5 process ($cur_pids) is still running and no replacement process appeared."
     else
         warn "fcitx5 did not appear to start in this session; start fcitx5 manually when ready."
     fi
